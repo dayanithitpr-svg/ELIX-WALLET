@@ -1,0 +1,38 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+.expo/
+.vite/
+coverage/
+
+# Environment & Secrets (never commit real .env files)
+.env
+.env.*
+!.env.example
+!.env.development.example
+!.env.staging.example
+!.env.production.example
+
+# Keys, Certificates & Wallet Backups
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*wallet-backup*.json
+
+# Local Database, Cache & Log Files
+*.db
+*.sqlite
+*.sqlite3
+dump.rdb
+pgdata/
+*.log
+
+# Test Artifacts & OS Files
+playwright-report/
+test-results/
+.DS_Store
+Thumbs.db

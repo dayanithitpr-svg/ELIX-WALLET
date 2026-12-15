@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "ELIX WALLET",
+    "slug": "elix-wallet",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "scheme": "aegiswallet",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.aegiswallet.multichain",
+      "infoPlist": {
+        "NSFaceIDUsageDescription": "Authenticate with Face ID to unlock your non-custodial wallet vault.",
+        "NSCameraUsageDescription": "Scan QR codes for wallet addresses and payment requests."
+      }
+    },
+    "android": {
+      "package": "com.aegiswallet.multichain",
+      "permissions": [
+        "USE_BIOMETRIC",
+        "USE_FINGERPRINT",
+        "CAMERA"
+      ]
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-local-authentication",
+      "expo-camera"
+    ]
+  }
+}
