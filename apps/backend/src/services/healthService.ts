@@ -25,6 +25,52 @@ export interface DetailedProviderHealth {
   checkedAt: string;
 }
 
+export interface ReadinessDependencyHealth {
+  configured: boolean;
+  healthStatus: 'CONNECTED' | 'DISCONNECTED' | 'NOT CONFIGURED';
+  responseTimeMs: number | null;
+  error?: string;
+}
+
+export interface ReadinessReport {
+  appName: string;
+  shortName: string;
+  status: 'ready' | 'not_ready';
+  ready: boolean;
+  checkedAt: string;
+  dependencies: {
+    postgresql: ReadinessDependencyHealth;
+    redis: ReadinessDependencyHealth;
+  };
+}
+
+function extractUrlSecrets(rawUrl?: string): string[] {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return [];
+  const out = [trimmed];
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.password) {
+      out.push(parsed.password, decodeURIComponent(parsed.password));
+    }
+    if (parsed.username) {
+      out.push(parsed.username, decodeURIComponent(parsed.username));
+    }
+  } catch {
+    // Keep raw value in secret list if unparseable
+  }
+  return out;
+}
+
+function sanitizeDependencyError(message: string | undefined, secrets: string[]): string | undefined {
+  if (!message) return undefined;
+  const scrubbedUri = message.replace(
+    /((?:postgres(?:ql)?|rediss?):\/\/)([^/\s"'`<>@]+)@/gi,
+    '$1[REDACTED]@'
+  );
+  return String(scrubSecrets(scrubbedUri, secrets));
+}
+
 function maskUrl(raw?: string): string | undefined {
   if (!raw) return undefined;
   try {
@@ -52,8 +98,35 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+export interface FullHealthReport {
+  appName: string;
+  shortName: string;
+  description: string;
+  overall: 'healthy' | 'degraded';
+  environment: string;
+  networkEnvironment: string;
+  mainnetTransactionsEnabled: boolean;
+  checkedAt: string;
+  providers: DetailedProviderHealth[];
+  usageStats: ReturnType<typeof getApiUsageStats>;
+}
+
 export class HealthService {
+  private static readonly REPORT_CACHE_TTL_MS = 25_000;
+  private static readonly CIRCUIT_FAILURE_THRESHOLD = 3;
+  private static readonly CIRCUIT_BASE_COOLDOWN_MS = 30_000;
+  private static readonly CIRCUIT_MAX_COOLDOWN_MS = 120_000;
   private readonly lastSuccessMap = new Map<string, string>();
+  private readonly circuitState = new Map<
+    string,
+    {
+      consecutiveFailures: number;
+      openUntilMs: number;
+      lastFailureResult?: DetailedProviderHealth;
+    }
+  >();
+  private cachedReport: { value: FullHealthReport; expiresAt: number } | null = null;
+  private inflightReport: Promise<FullHealthReport> | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -66,6 +139,46 @@ export class HealthService {
     return now;
   }
 
+  private async runWithCircuitBreaker(
+    key: string,
+    forceRefresh: boolean,
+    now: string,
+    probeFn: () => Promise<DetailedProviderHealth>
+  ): Promise<DetailedProviderHealth> {
+    const existing = this.circuitState.get(key);
+    if (!forceRefresh && existing && Date.now() < existing.openUntilMs && existing.lastFailureResult) {
+      return {
+        ...existing.lastFailureResult,
+        responseTimeMs: null,
+        checkedAt: now,
+        error: `${existing.lastFailureResult.error ?? 'Provider unavailable'} (cooldown active)`,
+      };
+    }
+
+    const result = await probeFn();
+    if (result.healthStatus === 'CONNECTED' || result.healthStatus === 'NOT CONFIGURED') {
+      this.circuitState.delete(key);
+      return result;
+    }
+
+    const failures = (existing?.consecutiveFailures ?? 0) + 1;
+    let openUntilMs = 0;
+    if (failures >= HealthService.CIRCUIT_FAILURE_THRESHOLD) {
+      const cooldown = Math.min(
+        HealthService.CIRCUIT_MAX_COOLDOWN_MS,
+        HealthService.CIRCUIT_BASE_COOLDOWN_MS *
+          Math.pow(2, failures - HealthService.CIRCUIT_FAILURE_THRESHOLD)
+      );
+      openUntilMs = Date.now() + cooldown;
+    }
+    this.circuitState.set(key, {
+      consecutiveFailures: failures,
+      openUntilMs,
+      lastFailureResult: result,
+    });
+    return result;
+  }
+
   private async probeHttpProvider(params: {
     key: string;
     name: string;
@@ -74,6 +187,7 @@ export class HealthService {
     url?: string;
     headers?: Record<string, string>;
     now: string;
+    forceRefresh?: boolean;
   }): Promise<DetailedProviderHealth> {
     if (!params.configured || !params.url) {
       return {
@@ -89,174 +203,216 @@ export class HealthService {
       };
     }
 
-    const start = Date.now();
-    try {
-      const res = await fetch(params.url, {
-        headers: params.headers,
-        signal: AbortSignal.timeout(Math.min(this.config.apiTimeoutMs, 7000)),
-      });
-      const latency = Date.now() - start;
+    return this.runWithCircuitBreaker(
+      params.key,
+      Boolean(params.forceRefresh),
+      params.now,
+      async () => {
+        const start = Date.now();
+        try {
+          const res = await fetch(params.url!, {
+            headers: params.headers,
+            signal: AbortSignal.timeout(Math.min(this.config.apiTimeoutMs, 5_000)),
+          });
+          const latency = Date.now() - start;
 
-      if (res.status === 429) {
-        return {
-          key: params.key,
-          name: params.name,
-          category: params.category,
-          configured: true,
-          healthStatus: 'RATE LIMITED',
-          responseTimeMs: latency,
-          lastSuccessfulCheck: this.lastSuccessMap.get(params.key) ?? null,
-          endpointMasked: maskUrl(params.url),
-          error: 'HTTP 429 Rate Limit Exceeded',
-          checkedAt: params.now,
-        };
+          if (res.status === 429) {
+            return {
+              key: params.key,
+              name: params.name,
+              category: params.category,
+              configured: true,
+              healthStatus: 'RATE LIMITED',
+              responseTimeMs: latency,
+              lastSuccessfulCheck: this.lastSuccessMap.get(params.key) ?? null,
+              endpointMasked: maskUrl(params.url),
+              error: 'HTTP 429 Rate Limit Exceeded',
+              checkedAt: params.now,
+            };
+          }
+
+          if (res.status === 401 || res.status === 403) {
+            return {
+              key: params.key,
+              name: params.name,
+              category: params.category,
+              configured: true,
+              healthStatus: 'ERROR',
+              responseTimeMs: latency,
+              lastSuccessfulCheck: this.lastSuccessMap.get(params.key) ?? null,
+              endpointMasked: maskUrl(params.url),
+              error: `Authentication rejected (HTTP ${res.status})`,
+              checkedAt: params.now,
+            };
+          }
+
+          if (!res.ok) {
+            return {
+              key: params.key,
+              name: params.name,
+              category: params.category,
+              configured: true,
+              healthStatus: 'DISCONNECTED',
+              responseTimeMs: latency,
+              lastSuccessfulCheck: this.lastSuccessMap.get(params.key) ?? null,
+              endpointMasked: maskUrl(params.url),
+              error: `HTTP ${res.status}`,
+              checkedAt: params.now,
+            };
+          }
+
+          const lastSuccess = this.recordSuccess(params.key, params.now);
+          return {
+            key: params.key,
+            name: params.name,
+            category: params.category,
+            configured: true,
+            healthStatus: 'CONNECTED',
+            responseTimeMs: latency,
+            lastSuccessfulCheck: lastSuccess,
+            endpointMasked: maskUrl(params.url),
+            checkedAt: params.now,
+          };
+        } catch (err) {
+          return {
+            key: params.key,
+            name: params.name,
+            category: params.category,
+            configured: true,
+            healthStatus: 'DISCONNECTED',
+            responseTimeMs: Date.now() - start,
+            lastSuccessfulCheck: this.lastSuccessMap.get(params.key) ?? null,
+            endpointMasked: maskUrl(params.url),
+            error: err instanceof Error ? String(scrubSecrets(err.message)) : 'Probe unreachable',
+            checkedAt: params.now,
+          };
+        }
       }
-
-      if (res.status === 401 || res.status === 403) {
-        return {
-          key: params.key,
-          name: params.name,
-          category: params.category,
-          configured: true,
-          healthStatus: 'ERROR',
-          responseTimeMs: latency,
-          lastSuccessfulCheck: this.lastSuccessMap.get(params.key) ?? null,
-          endpointMasked: maskUrl(params.url),
-          error: `Authentication rejected (HTTP ${res.status})`,
-          checkedAt: params.now,
-        };
-      }
-
-      if (!res.ok) {
-        return {
-          key: params.key,
-          name: params.name,
-          category: params.category,
-          configured: true,
-          healthStatus: 'DISCONNECTED',
-          responseTimeMs: latency,
-          lastSuccessfulCheck: this.lastSuccessMap.get(params.key) ?? null,
-          endpointMasked: maskUrl(params.url),
-          error: `HTTP ${res.status}`,
-          checkedAt: params.now,
-        };
-      }
-
-      const lastSuccess = this.recordSuccess(params.key, params.now);
-      return {
-        key: params.key,
-        name: params.name,
-        category: params.category,
-        configured: true,
-        healthStatus: 'CONNECTED',
-        responseTimeMs: latency,
-        lastSuccessfulCheck: lastSuccess,
-        endpointMasked: maskUrl(params.url),
-        checkedAt: params.now,
-      };
-    } catch (err) {
-      return {
-        key: params.key,
-        name: params.name,
-        category: params.category,
-        configured: true,
-        healthStatus: 'DISCONNECTED',
-        responseTimeMs: Date.now() - start,
-        lastSuccessfulCheck: this.lastSuccessMap.get(params.key) ?? null,
-        endpointMasked: maskUrl(params.url),
-        error: err instanceof Error ? String(scrubSecrets(err.message)) : 'Probe unreachable',
-        checkedAt: params.now,
-      };
-    }
+    );
   }
 
-  async getFullHealthReport(): Promise<{
-    appName: string;
-    shortName: string;
-    description: string;
-    overall: 'healthy' | 'degraded';
-    environment: string;
-    networkEnvironment: string;
-    mainnetTransactionsEnabled: boolean;
-    checkedAt: string;
-    providers: DetailedProviderHealth[];
-    usageStats: ReturnType<typeof getApiUsageStats>;
-  }> {
-    const now = new Date().toISOString();
-    const providers: DetailedProviderHealth[] = [];
+  private getConfiguredInfraSecrets(): string[] {
+    return [
+      ...extractUrlSecrets(this.config.databaseUrl),
+      ...extractUrlSecrets(this.config.redisUrl),
+    ];
+  }
 
-    const [pgHealth, redisHealth] = await Promise.all([
-      this.stores.db.isHealthy(),
-      this.stores.cache.isHealthy(),
+  private async checkDependencyHealth(
+    key: 'postgresql' | 'redis',
+    name: string,
+    store: {
+      isHealthy(): Promise<{
+        configured: boolean;
+        connected: boolean;
+        latencyMs?: number;
+        message?: string;
+      }>;
+    },
+    now: string,
+    secrets: string[]
+  ): Promise<DetailedProviderHealth> {
+    const health = await store.isHealthy();
+    const healthStatus: 'CONNECTED' | 'DISCONNECTED' | 'NOT CONFIGURED' = !health.configured
+      ? 'NOT CONFIGURED'
+      : health.connected
+        ? 'CONNECTED'
+        : 'DISCONNECTED';
+
+    return {
+      key,
+      name,
+      category: 'database',
+      configured: health.configured,
+      healthStatus,
+      responseTimeMs: health.latencyMs ?? null,
+      lastSuccessfulCheck: health.connected
+        ? this.recordSuccess(key, now)
+        : this.lastSuccessMap.get(key) ?? null,
+      error: sanitizeDependencyError(health.message, secrets),
+      checkedAt: now,
+    };
+  }
+
+  async getReadinessReport(): Promise<ReadinessReport> {
+    const now = new Date().toISOString();
+    const secrets = this.getConfiguredInfraSecrets();
+    const [pg, redis] = await Promise.all([
+      this.checkDependencyHealth('postgresql', 'PostgreSQL', this.stores.db, now, secrets),
+      this.checkDependencyHealth('redis', 'Redis', this.stores.cache, now, secrets),
     ]);
 
-    providers.push({
-      key: 'postgresql',
-      name: 'PostgreSQL',
-      category: 'database',
-      configured: pgHealth.configured,
-      healthStatus: !pgHealth.configured
-        ? 'NOT CONFIGURED'
-        : pgHealth.connected
-          ? 'CONNECTED'
-          : 'DISCONNECTED',
-      responseTimeMs: pgHealth.latencyMs ?? null,
-      lastSuccessfulCheck: pgHealth.connected
-        ? this.recordSuccess('postgresql', now)
-        : this.lastSuccessMap.get('postgresql') ?? null,
-      error: pgHealth.message,
+    const ready =
+      pg.configured &&
+      pg.healthStatus === 'CONNECTED' &&
+      redis.configured &&
+      redis.healthStatus === 'CONNECTED';
+
+    return {
+      appName: 'ELIX WALLET',
+      shortName: 'ELIX',
+      status: ready ? 'ready' : 'not_ready',
+      ready,
       checkedAt: now,
-    });
+      dependencies: {
+        postgresql: {
+          configured: pg.configured,
+          healthStatus: pg.healthStatus as ReadinessDependencyHealth['healthStatus'],
+          responseTimeMs: pg.responseTimeMs,
+          ...(pg.error ? { error: pg.error } : {}),
+        },
+        redis: {
+          configured: redis.configured,
+          healthStatus: redis.healthStatus as ReadinessDependencyHealth['healthStatus'],
+          responseTimeMs: redis.responseTimeMs,
+          ...(redis.error ? { error: redis.error } : {}),
+        },
+      },
+    };
+  }
 
-    providers.push({
-      key: 'redis',
-      name: 'Redis',
-      category: 'database',
-      configured: redisHealth.configured,
-      healthStatus: !redisHealth.configured
-        ? 'NOT CONFIGURED'
-        : redisHealth.connected
-          ? 'CONNECTED'
-          : 'DISCONNECTED',
-      responseTimeMs: redisHealth.latencyMs ?? null,
-      lastSuccessfulCheck: redisHealth.connected
-        ? this.recordSuccess('redis', now)
-        : this.lastSuccessMap.get('redis') ?? null,
-      error: redisHealth.message,
-      checkedAt: now,
-    });
+  async getFullHealthReport(forceRefresh = false): Promise<FullHealthReport> {
+    const cacheAllowed = this.config.nodeEnv !== 'test' && !forceRefresh;
+    if (cacheAllowed && this.cachedReport && Date.now() < this.cachedReport.expiresAt) {
+      return this.cachedReport.value;
+    }
+    if (!forceRefresh && this.inflightReport) {
+      return this.inflightReport;
+    }
 
-    // Check all 8 mainnet adapters with bounded RPC concurrency and real chain ID / cluster / genesis verification
-    const rpcChecks = await mapWithConcurrency(MAINNET_NETWORK_IDS, 4, async (netId) => {
-      const net = SUPPORTED_NETWORKS[netId];
-      const cfg = this.config.rpc[netId];
-      const check = await this.registry.get(netId).checkHealth();
-      const key = `rpc_${netId}`;
-      const lastSuccess = check.ok
-        ? this.recordSuccess(key, now)
-        : this.lastSuccessMap.get(key) ?? null;
+    const runPromise = this.computeFullHealthReport(forceRefresh)
+      .then((report) => {
+        if (this.config.nodeEnv !== 'test') {
+          this.cachedReport = {
+            value: report,
+            expiresAt: Date.now() + HealthService.REPORT_CACHE_TTL_MS,
+          };
+        }
+        return report;
+      })
+      .finally(() => {
+        this.inflightReport = null;
+      });
 
-      const healthStatus: HealthCheckStatus =
-        check.status === 'NOT_CONFIGURED'
-          ? 'NOT CONFIGURED'
-          : check.status === 'RATE_LIMITED'
-            ? 'RATE LIMITED'
-            : check.status;
+    this.inflightReport = runPromise;
+    return runPromise;
+  }
 
-      return {
-        key,
-        name: `${net.name} RPC`,
-        category: 'rpc',
-        configured: Boolean(cfg?.primaryUrl),
-        healthStatus,
-        responseTimeMs: check.latencyMs,
-        lastSuccessfulCheck: lastSuccess,
-        endpointMasked: maskUrl(cfg?.primaryUrl),
-        error: check.ok ? undefined : check.message ? String(scrubSecrets(check.message)) : undefined,
-        checkedAt: now,
-      } satisfies DetailedProviderHealth;
-    });
-    providers.push(...rpcChecks);
+  private async computeFullHealthReport(forceRefresh = false): Promise<FullHealthReport> {
+    const now = new Date().toISOString();
+    const providers: DetailedProviderHealth[] = [];
+    const secrets = this.getConfiguredInfraSecrets();
+
+    const [pgProvider, redisProvider] = await Promise.all([
+      this.checkDependencyHealth('postgresql', 'PostgreSQL', this.stores.db, now, secrets),
+      this.checkDependencyHealth('redis', 'Redis', this.stores.cache, now, secrets),
+    ]);
+
+    providers.push(pgProvider, redisProvider);
+
+    const activeSolanaNet =
+      this.config.networkEnvironment === 'testnet' ? 'solana-devnet' : 'solana';
+    const solCfg = this.config.rpc[activeSolanaNet];
 
     // Individual named infrastructure & external API providers (never report CONNECTED without real probe)
     const alchemyUrl = this.config.alchemyApiKey
@@ -430,15 +586,41 @@ export class HealthService {
         }),
     ];
 
-    const externalProbes = await mapWithConcurrency(probeJobs, 4, (job) => job());
+    const [rpcChecks, externalProbes, activeSolDevnetCheck] = await Promise.all([
+      mapWithConcurrency(MAINNET_NETWORK_IDS, 8, async (netId) => {
+        const net = SUPPORTED_NETWORKS[netId];
+        const cfg = this.config.rpc[netId];
+        const key = `rpc_${netId}`;
+        return this.runWithCircuitBreaker(key, forceRefresh, now, async () => {
+          const check = await this.registry.get(netId).checkHealth();
+          const lastSuccess = check.ok
+            ? this.recordSuccess(key, now)
+            : this.lastSuccessMap.get(key) ?? null;
 
-    const activeSolanaNet =
-      this.config.networkEnvironment === 'testnet' ? 'solana-devnet' : 'solana';
-    const solCfg = this.config.rpc[activeSolanaNet];
-    const activeSolCheck =
-      activeSolanaNet === 'solana'
-        ? rpcChecks.find((p) => p.key === 'rpc_solana')
-        : await (async () => {
+          const healthStatus: HealthCheckStatus =
+            check.status === 'NOT_CONFIGURED'
+              ? 'NOT CONFIGURED'
+              : check.status === 'RATE_LIMITED'
+                ? 'RATE LIMITED'
+                : check.status;
+
+          return {
+            key,
+            name: `${net.name} RPC`,
+            category: 'rpc',
+            configured: Boolean(cfg?.primaryUrl),
+            healthStatus,
+            responseTimeMs: check.latencyMs,
+            lastSuccessfulCheck: lastSuccess,
+            endpointMasked: maskUrl(cfg?.primaryUrl),
+            error: check.ok ? undefined : check.message ? String(scrubSecrets(check.message)) : undefined,
+            checkedAt: now,
+          } satisfies DetailedProviderHealth;
+        });
+      }),
+      mapWithConcurrency(probeJobs, 8, (job) => job()),
+      activeSolanaNet === 'solana-devnet'
+        ? this.runWithCircuitBreaker('rpc_solana-devnet', forceRefresh, now, async () => {
             const check = await this.registry.get('solana-devnet').checkHealth();
             const key = 'rpc_solana-devnet';
             const lastSuccess = check.ok
@@ -462,7 +644,16 @@ export class HealthService {
               error: check.ok ? undefined : check.message ? String(scrubSecrets(check.message)) : undefined,
               checkedAt: now,
             } satisfies DetailedProviderHealth;
-          })();
+          })
+        : Promise.resolve(undefined),
+    ]);
+
+    providers.push(...rpcChecks);
+
+    const activeSolCheck =
+      activeSolanaNet === 'solana'
+        ? rpcChecks.find((p) => p.key === 'rpc_solana')
+        : activeSolDevnetCheck;
 
     if (activeSolanaNet === 'solana-devnet' && activeSolCheck) {
       providers.push(activeSolCheck);
@@ -484,11 +675,11 @@ export class HealthService {
       }
     );
 
-    // Persist health status to PostgreSQL api_provider_settings if connected
+    // Persist health status to PostgreSQL api_provider_settings in parallel without blocking response
     if (this.stores.db.pool) {
-      for (const p of providers) {
-        this.stores.db
-          .query(
+      void Promise.allSettled(
+        providers.map((p) =>
+          this.stores.db.query(
             `INSERT INTO api_provider_settings (provider_key, category, display_name, is_configured, last_health_status, last_checked_at, last_successful_check, response_time_ms, last_error, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
              ON CONFLICT (provider_key) DO UPDATE SET
@@ -511,8 +702,8 @@ export class HealthService {
               p.error ?? null,
             ]
           )
-          .catch(() => undefined);
-      }
+        )
+      );
     }
 
     const anyError = providers.some(

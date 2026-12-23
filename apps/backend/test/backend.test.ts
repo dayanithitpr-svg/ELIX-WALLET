@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createBackendApp } from '../src/app.js';
 import { loadConfig } from '../src/config/env.js';
+import { fetchProviderJson, ProviderApiError } from '../src/utils/httpClient.js';
 import { scrubSecrets } from '../src/utils/logger.js';
 
 const originalFetch = globalThis.fetch;
@@ -855,20 +856,60 @@ describe('backend security, mainnet safety, auth rotation & provider integration
 
   it('wires all 6 Alchemy EVM Mainnets and Helius Solana Mainnet in loadConfig(), caches portfolio cleanly, and keeps Mainnet writes blocked', async () => {
     const { vi } = await import('vitest');
-    const cfg = loadConfig();
-    if (cfg.alchemyApiKey) {
+    const envKeys = [
+      'NODE_ENV',
+      'NETWORK_ENVIRONMENT',
+      'ENABLE_MAINNET_TRANSACTIONS',
+      'ALCHEMY_API_KEY',
+      'HELIUS_API_KEY',
+      'ETH_MAINNET_RPC_URL',
+      'BSC_MAINNET_RPC_URL',
+      'POLYGON_MAINNET_RPC_URL',
+      'ARBITRUM_MAINNET_RPC_URL',
+      'OPTIMISM_MAINNET_RPC_URL',
+      'AVALANCHE_MAINNET_RPC_URL',
+      'SOLANA_MAINNET_RPC_URL',
+      'SOLANA_DEVNET_RPC_URL',
+    ] as const;
+    const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+
+    try {
+      for (const k of envKeys) {
+        delete process.env[k];
+      }
+      process.env.NODE_ENV = 'test';
+      process.env.NETWORK_ENVIRONMENT = 'testnet';
+      process.env.ENABLE_MAINNET_TRANSACTIONS = 'false';
+      process.env.ALCHEMY_API_KEY = 'alch_test_unit_key';
+      process.env.HELIUS_API_KEY = 'helius_test_unit_key';
+
+      const cfg = loadConfig();
       expect(cfg.rpc.ethereum?.primaryUrl).toContain('eth-mainnet.g.alchemy.com');
       expect(cfg.rpc.bsc?.primaryUrl).toContain('bnb-mainnet.g.alchemy.com');
       expect(cfg.rpc.polygon?.primaryUrl).toContain('polygon-mainnet.g.alchemy.com');
       expect(cfg.rpc.arbitrum?.primaryUrl).toContain('arb-mainnet.g.alchemy.com');
       expect(cfg.rpc.optimism?.primaryUrl).toContain('opt-mainnet.g.alchemy.com');
       expect(cfg.rpc.avalanche?.primaryUrl).toContain('avax-mainnet.g.alchemy.com');
-    }
-    if (cfg.heliusApiKey) {
       expect(cfg.rpc.solana?.primaryUrl).toContain('mainnet.helius-rpc.com');
       expect(cfg.rpc['solana-devnet']?.primaryUrl).toContain('devnet.helius-rpc.com');
+      expect(cfg.enableMainnetTransactions).toBe(false);
+
+      // Explicit per-network RPC URL overrides take precedence over key-derived templates
+      process.env.SOLANA_MAINNET_RPC_URL = 'https://solana-mainnet.g.alchemy.com/v2/alch_test_unit_key';
+      const overrideCfg = loadConfig();
+      expect(overrideCfg.rpc.solana?.primaryUrl).toBe(
+        'https://solana-mainnet.g.alchemy.com/v2/alch_test_unit_key'
+      );
+    } finally {
+      for (const k of envKeys) {
+        const prev = savedEnv[k];
+        if (prev === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = prev;
+        }
+      }
     }
-    expect(cfg.enableMainnetTransactions).toBe(false);
 
     // Verify all 8 Mainnets allow read-only /balances without enabling Mainnet transactions, while /prepare & /broadcast stay 403
     const ctx = createBackendApp({
@@ -903,6 +944,9 @@ describe('backend security, mainnet safety, auth rotation & provider integration
     globalThis.fetch = vi.fn(async (input, init) => {
       const url = String(input);
       if (url.includes('blockstream.info') || url.includes('mempool.space')) {
+        if (url.endsWith('/block-height/0')) {
+          return new Response('000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f', { status: 200 });
+        }
         return new Response(
           JSON.stringify({ address: 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu', chain_stats: { funded_txo_sum: 0, spent_txo_sum: 0, tx_count: 0 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 } }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -951,5 +995,333 @@ describe('backend security, mainnet safety, auth rotation & provider integration
     });
     expect(bscPrepBlocked.status).toBe(403);
     expect(bscPrepBlocked.body.error).toBe('MAINNET_TRANSACTIONS_DISABLED');
+  });
+
+  it('redacts Alchemy, Infura, QuickNode, userinfo, and query secrets without over-redacting tx hashes or addresses', () => {
+    const txHash = '0x' + 'cd'.repeat(32);
+    const evmAddr = '0x9858EfFD232B4033E47d90003D41EC34EcaEda94';
+    const btcAddr = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu';
+    const solAddr = '11111111111111111111111111111111';
+
+    const scrubbed = scrubSecrets({
+      alchemy: 'https://eth-mainnet.g.alchemy.com/v2/alch_secretKey_9988',
+      infura: 'https://mainnet.infura.io/v3/infuraProjectId_99887766',
+      quicknode: 'https://bold-sun.quiknode.pro/qnSecretToken_11223344/',
+      userinfo: 'https://rpcuser:rpcpass123@node.example.com/rpc?token=tokSecret',
+      authHeader: 'Authorization: Bearer bearerSecretValue999',
+      txHash,
+      evmAddr,
+      btcAddr,
+      solAddr,
+      txLog: `Confirmed tx ${txHash} for ${evmAddr}`,
+    }) as Record<string, string>;
+
+    expect(scrubbed.alchemy).toBe('https://eth-mainnet.g.alchemy.com/v2/[REDACTED]');
+    expect(scrubbed.infura).toBe('https://mainnet.infura.io/v3/[REDACTED]');
+    expect(scrubbed.quicknode).toBe('https://bold-sun.quiknode.pro/[REDACTED]/');
+    expect(scrubbed.userinfo).toBe('https://[REDACTED]@node.example.com/rpc?token=[REDACTED]');
+    expect(scrubbed.authHeader).toBe('Authorization: [REDACTED]');
+    expect(scrubbed.txHash).toBe(txHash);
+    expect(scrubbed.evmAddr).toBe(evmAddr);
+    expect(scrubbed.btcAddr).toBe(btcAddr);
+    expect(scrubbed.solAddr).toBe(solAddr);
+    expect(scrubbed.txLog).toBe(`Confirmed tx ${txHash} for ${evmAddr}`);
+  });
+
+  it('sanitizes ProviderApiError upstream response bodies/URLs and Express HTTP 500 error responses', async () => {
+    // 1. HTML upstream error body is never embedded in ProviderApiError
+    globalThis.fetch = vi.fn(async () => {
+      return new Response('<html><body>Secret upstream stack trace api-key=leakedKey</body></html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }) as typeof fetch;
+
+    let htmlErr: unknown;
+    try {
+      await fetchProviderJson('https://provider.example.com/v3/secretProj99?api-key=secretQuery99', {
+        providerName: 'TestProvider',
+        retries: 0,
+      });
+    } catch (e) {
+      htmlErr = e;
+    }
+    expect(htmlErr).toBeInstanceOf(ProviderApiError);
+    expect((htmlErr as ProviderApiError).statusCode).toBe(502);
+    expect((htmlErr as Error).message).toBe('TestProvider HTTP 502');
+    expect((htmlErr as Error).message).not.toContain('<html>');
+    expect((htmlErr as Error).message).not.toContain('leakedKey');
+
+    // 2. JSON upstream error body preserves safe message while masking embedded URLs/credentials
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          code: 'UPSTREAM_ERR',
+          message: 'Failed calling https://user:pass@mainnet.infura.io/v3/infuraLeak99?key=abc',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    let jsonErr: unknown;
+    try {
+      await fetchProviderJson('https://provider.example.com/api', {
+        providerName: 'TestProvider',
+        retries: 0,
+      });
+    } catch (e) {
+      jsonErr = e;
+    }
+    expect(jsonErr).toBeInstanceOf(ProviderApiError);
+    expect((jsonErr as Error).message).toContain('UPSTREAM_ERR');
+    expect((jsonErr as Error).message).toContain('mainnet.infura.io/[REDACTED]');
+    expect((jsonErr as Error).message).not.toContain('infuraLeak99');
+    expect((jsonErr as Error).message).not.toContain('pass');
+
+    // 3. Express HTTP 500 handler scrubs secrets and raw URLs in dev/test and hides details in prod
+    const devCtx = createBackendApp({ nodeEnv: 'development', databaseUrl: '', redisUrl: '' });
+    vi.spyOn(devCtx.registry, 'get').mockImplementationOnce(() => {
+      throw new Error(
+        'Upstream crash at https://user:pw@eth-mainnet.g.alchemy.com/v2/alchSecret99?api-key=leak99'
+      );
+    });
+    const dev500 = await request(devCtx.app)
+      .post('/api/security/verify-address')
+      .send({ networkId: 'ethereum', address: '0x9858EfFD232B4033E47d90003D41EC34EcaEda94' });
+    expect(dev500.status).toBe(500);
+    expect(dev500.body.error).toBe('INTERNAL_ERROR');
+    expect(dev500.body.message).toContain('eth-mainnet.g.alchemy.com/[REDACTED]');
+    expect(dev500.body.message).not.toContain('alchSecret99');
+    expect(dev500.body.message).not.toContain('leak99');
+    expect(dev500.body.message).not.toContain('user:pw');
+  });
+
+  it('exposes GET /api/health/ready returning 200 when DB+Redis are connected, 503 when unavailable/unconfigured, and scrubs errors without external probes', async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('Readiness check must not call external HTTP/RPC providers');
+    });
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const dbUrlWithSecret = 'postgresql://wallet_user:pgSuperSecret99@localhost:5433/aegis_wallet';
+    const redisUrlWithSecret = 'redis://:redisSuperSecret88@localhost:6379';
+
+    // 1. Both PostgreSQL and Redis healthy -> 200 { status: 'ready', ready: true }
+    const healthyCtx = createBackendApp({
+      nodeEnv: 'test',
+      databaseUrl: dbUrlWithSecret,
+      redisUrl: redisUrlWithSecret,
+    });
+    vi.spyOn(healthyCtx.stores.db, 'isHealthy').mockResolvedValue({
+      configured: true,
+      connected: true,
+      latencyMs: 3,
+    });
+    vi.spyOn(healthyCtx.stores.cache, 'isHealthy').mockResolvedValue({
+      configured: true,
+      connected: true,
+      latencyMs: 2,
+    });
+
+    const readyRes = await request(healthyCtx.app).get('/api/health/ready');
+    expect(readyRes.status).toBe(200);
+    expect(readyRes.body.status).toBe('ready');
+    expect(readyRes.body.ready).toBe(true);
+    expect(readyRes.body.dependencies.postgresql.healthStatus).toBe('CONNECTED');
+    expect(readyRes.body.dependencies.redis.healthStatus).toBe('CONNECTED');
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Preserve /api/health/live behavior
+    const liveRes = await request(healthyCtx.app).get('/api/health/live');
+    expect(liveRes.status).toBe(200);
+    expect(liveRes.body.status).toBe('ok');
+
+    // 2. PostgreSQL unavailable -> 503 + secret scrubbing
+    vi.spyOn(healthyCtx.stores.db, 'isHealthy').mockResolvedValueOnce({
+      configured: true,
+      connected: false,
+      latencyMs: 5,
+      message: `Connection refused for ${dbUrlWithSecret}?password=pgSuperSecret99`,
+    });
+    const pgDownRes = await request(healthyCtx.app).get('/api/health/ready');
+    expect(pgDownRes.status).toBe(503);
+    expect(pgDownRes.body.status).toBe('not_ready');
+    expect(pgDownRes.body.ready).toBe(false);
+    expect(pgDownRes.body.dependencies.postgresql.healthStatus).toBe('DISCONNECTED');
+    expect(JSON.stringify(pgDownRes.body)).not.toContain('pgSuperSecret99');
+
+    // 3. Redis unavailable -> 503 + secret scrubbing
+    vi.spyOn(healthyCtx.stores.cache, 'isHealthy').mockResolvedValueOnce({
+      configured: true,
+      connected: false,
+      latencyMs: 4,
+      message: `Auth failed on ${redisUrlWithSecret}`,
+    });
+    const redisDownRes = await request(healthyCtx.app).get('/api/health/ready');
+    expect(redisDownRes.status).toBe(503);
+    expect(redisDownRes.body.status).toBe('not_ready');
+    expect(redisDownRes.body.ready).toBe(false);
+    expect(redisDownRes.body.dependencies.redis.healthStatus).toBe('DISCONNECTED');
+    expect(JSON.stringify(redisDownRes.body)).not.toContain('redisSuperSecret88');
+
+    // 4. Both unavailable / unconfigured -> 503
+    const unconfiguredCtx = createBackendApp({
+      nodeEnv: 'test',
+      databaseUrl: '',
+      redisUrl: '',
+    });
+    const bothDownRes = await request(unconfiguredCtx.app).get('/api/health/ready');
+    expect(bothDownRes.status).toBe(503);
+    expect(bothDownRes.body.status).toBe('not_ready');
+    expect(bothDownRes.body.ready).toBe(false);
+    expect(bothDownRes.body.dependencies.postgresql.healthStatus).toBe('NOT CONFIGURED');
+    expect(bothDownRes.body.dependencies.redis.healthStatus).toBe('NOT CONFIGURED');
+
+    // 5. Async rejection propagates safely without leaking credentials or URLs
+    const errCtx = createBackendApp({
+      nodeEnv: 'production',
+      databaseUrl: dbUrlWithSecret,
+      redisUrl: '',
+    });
+    vi.spyOn(errCtx.stores.db, 'isHealthy').mockRejectedValueOnce(
+      new Error('Unexpected pool failure at https://admin:topSecret99@db.example.com/v2/secretToken99')
+    );
+    const asyncErrRes = await request(errCtx.app).get('/api/health/ready');
+    expect(asyncErrRes.status).toBe(500);
+    expect(asyncErrRes.body).toEqual({
+      error: 'INTERNAL_ERROR',
+      message: 'Internal server error',
+    });
+    expect(JSON.stringify(asyncErrRes.body)).not.toContain('topSecret99');
+    expect(JSON.stringify(asyncErrRes.body)).not.toContain('secretToken99');
+  });
+
+  it('supports swap testnet capability checks, token inspection validation, and merges DB transaction_metadata with live status updates', async () => {
+    const walletAddr = '0x9858EfFD232B4033E47d90003D41EC34EcaEda94';
+    const txHash = '0x' + 'ab'.repeat(32);
+
+    const ctx = createBackendApp({
+      nodeEnv: 'test',
+      networkEnvironment: 'testnet',
+      enableMainnetTransactions: false,
+      enableSwap: true,
+      zeroxApiKey: '',
+      oneinchApiKey: '',
+      jupiterApiKey: '',
+      databaseUrl: '',
+      redisUrl: '',
+      rpc: {
+        sepolia: { primaryUrl: 'https://sepolia.example.com', expectedChainId: 11155111 },
+      },
+    });
+
+    // 1. Swap capabilities surface testnets accurately and mark Solana Devnet unsupported
+    const swapNetsRes = await request(ctx.app).get('/api/trade/swap/networks');
+    expect(swapNetsRes.status).toBe(200);
+    const nets = swapNetsRes.body.networks as Array<{
+      networkId: string;
+      isTestnet: boolean;
+      supported: boolean;
+      providerConfigured: boolean;
+      mainnetBlocked: boolean;
+      reason?: string;
+    }>;
+    const sepoliaCap = nets.find((n) => n.networkId === 'sepolia');
+    const solDevCap = nets.find((n) => n.networkId === 'solana-devnet');
+    const ethCap = nets.find((n) => n.networkId === 'ethereum');
+    expect(sepoliaCap?.isTestnet).toBe(true);
+    expect(sepoliaCap?.supported).toBe(true);
+    expect(sepoliaCap?.providerConfigured).toBe(false);
+    expect(solDevCap?.isTestnet).toBe(true);
+    expect(solDevCap?.supported).toBe(false);
+    expect(ethCap?.mainnetBlocked).toBe(true);
+
+    // Solana Devnet swap quote never silently routes to mainnet Jupiter
+    const solDevQuote = await request(ctx.app).post('/api/trade/swap/quote').send({
+      networkId: 'solana-devnet',
+      sellToken: 'native',
+      buyToken: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      sellAmountBaseUnits: '10000000',
+      takerAddress: '11111111111111111111111111111111',
+    });
+    expect(solDevQuote.status).toBe(200);
+    expect(solDevQuote.body.status).toBe('api_not_configured');
+    expect(solDevQuote.body.message).toContain('Solana Devnet');
+
+    // Sepolia swap quote honestly explains missing ZEROX_API_KEY
+    const sepoliaQuote = await request(ctx.app).post('/api/trade/swap/quote').send({
+      networkId: 'sepolia',
+      sellToken: 'native',
+      buyToken: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
+      sellAmountBaseUnits: '10000000000000000',
+      takerAddress: walletAddr,
+    });
+    expect(sepoliaQuote.status).toBe(200);
+    expect(sepoliaQuote.body.status).toBe('api_not_configured');
+
+    // 2. Token inspection rejects Bitcoin UTXO networks and resolves trusted Sepolia USDC
+    const btcInspect = await request(ctx.app)
+      .post('/api/networks/bitcoin-testnet/tokens/inspect')
+      .send({ contractAddress: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238' });
+    expect(btcInspect.status).toBe(400);
+    expect(btcInspect.body.error).toBe('UNSUPPORTED_TOKEN_STANDARD');
+
+    const sepoliaUsdc = await request(ctx.app)
+      .post('/api/networks/sepolia/tokens/inspect')
+      .send({ contractAddress: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238' });
+    expect(sepoliaUsdc.status).toBe(200);
+    expect(sepoliaUsdc.body.status).toBe('ok');
+    expect(sepoliaUsdc.body.data.symbol).toBe('USDC');
+    expect(sepoliaUsdc.body.data.verified).toBe(true);
+
+    // 3. History endpoint merges transaction_metadata and refreshes pending -> confirmed status
+    const queries: string[] = [];
+    (ctx.stores.db as any).pool = {};
+    vi.spyOn(ctx.stores.db, 'query').mockImplementation(async (sql: string) => {
+      queries.push(sql);
+      if (sql.includes('FROM transaction_metadata')) {
+        return {
+          rows: [
+            {
+              tx_hash: txHash,
+              tx_type: 'send',
+              status: 'pending',
+              from_address: walletAddr,
+              to_address: '0x2222222222222222222222222222222222222222',
+              amount: '0.05',
+              symbol: 'ETH',
+              fee_native: null,
+              block_number: null,
+              explorer_url: `https://sepolia.etherscan.io/tx/${txHash}`,
+              tx_timestamp: '2026-12-22T03:00:00Z',
+            },
+          ],
+        } as any;
+      }
+      return { rows: [] } as any;
+    });
+
+    const adapter = ctx.registry.get('sepolia');
+    vi.spyOn(adapter, 'getTransactionHistory').mockResolvedValueOnce({
+      status: 'api_not_configured',
+      provider: 'Etherscan v2 Indexer',
+      lastUpdated: null,
+      data: null,
+      message: 'Unconfigured',
+    });
+    vi.spyOn(adapter, 'getTransactionStatus').mockResolvedValueOnce({
+      status: 'ok',
+      provider: 'Sepolia RPC',
+      lastUpdated: new Date().toISOString(),
+      data: { status: 'confirmed', confirmations: 3, blockNumber: 7500123 },
+    });
+
+    const histRes = await request(ctx.app).get(`/api/networks/sepolia/history/${walletAddr}`);
+    expect(histRes.status).toBe(200);
+    expect(histRes.body.status).toBe('ok');
+    expect(histRes.body.data).toHaveLength(1);
+    expect(histRes.body.data[0].hash).toBe(txHash);
+    expect(histRes.body.data[0].status).toBe('confirmed');
+    expect(histRes.body.data[0].blockNumber).toBe(7500123);
+    expect(queries.some((q) => q.includes('UPDATE transaction_metadata'))).toBe(true);
   });
 });

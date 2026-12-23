@@ -66,7 +66,44 @@ export interface FeeEstimate {
 }
 
 export type TransactionType = 'send' | 'receive' | 'swap' | 'bridge' | 'contract_call' | 'approval' | 'unknown';
-export type TransactionStatus = 'pending' | 'confirming' | 'confirmed' | 'failed';
+export type TransactionStatus = 'pending' | 'confirming' | 'confirmed' | 'failed' | 'replaced';
+
+export interface CustomTokenConfig {
+  networkId: NetworkId;
+  contractAddress: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  logoUri?: string;
+  coingeckoId?: string;
+  verified: boolean;
+  source: 'trusted_list' | 'onchain_rpc';
+}
+
+export interface TokenMetadataLookupResult {
+  networkId: NetworkId;
+  contractAddress: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  logoUri?: string;
+  coingeckoId?: string;
+  verified: boolean;
+  source: 'trusted_list' | 'onchain_rpc';
+  warning?: string;
+}
+
+export interface SwapNetworkCapability {
+  networkId: NetworkId;
+  name: string;
+  shortName: string;
+  isTestnet: boolean;
+  supported: boolean;
+  providerConfigured: boolean;
+  mainnetBlocked: boolean;
+  providerName: string;
+  reason?: string;
+}
 
 export interface NormalizedTransaction {
   hash: string;
@@ -81,9 +118,12 @@ export interface NormalizedTransaction {
   symbol: string;
   tokenAddress?: string | null;
   feeNative?: string;
+  platformFeeAmount?: string;
+  platformFeeAsset?: string;
   blockNumber?: number | null;
   confirmations?: number;
   timestamp: string | null;
+  lastCheckedAt?: string | null;
   explorerUrl: string;
 }
 

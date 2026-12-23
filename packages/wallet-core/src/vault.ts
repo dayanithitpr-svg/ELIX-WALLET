@@ -8,6 +8,22 @@ const KEY_LENGTH_BYTES = 32; // AES-256
 const SALT_BYTES = 16;
 const NONCE_BYTES = 12;
 
+export const PIN_MIN_LENGTH = 6;
+export const PIN_MAX_LENGTH = 12;
+
+export function validateWalletPin(pin: string): { valid: boolean; reason?: string } {
+  if (!pin || !/^\d+$/.test(pin)) {
+    return { valid: false, reason: 'Wallet PIN must contain numeric digits (0–9) only.' };
+  }
+  if (pin.length < PIN_MIN_LENGTH) {
+    return { valid: false, reason: `Wallet PIN must be at least ${PIN_MIN_LENGTH} digits.` };
+  }
+  if (pin.length > PIN_MAX_LENGTH) {
+    return { valid: false, reason: `Wallet PIN must be at most ${PIN_MAX_LENGTH} digits.` };
+  }
+  return { valid: true };
+}
+
 export interface WalletVaultPayload {
   version: 1;
   mnemonic: string;
@@ -101,8 +117,9 @@ export function decryptVault(
 }
 
 export function hashPin(pin: string, existingSaltHex?: string): { hashHex: string; saltHex: string } {
-  if (!/^\d{6,12}$/.test(pin)) {
-    throw new Error('PIN must be 6 to 12 digits');
+  const check = validateWalletPin(pin);
+  if (!check.valid) {
+    throw new Error(check.reason ?? 'PIN must be 6 to 12 numeric digits');
   }
   const salt = existingSaltHex ? hexToBytes(existingSaltHex) : randomBytes(SALT_BYTES);
   const derived = pbkdf2(sha256, new TextEncoder().encode(pin), salt, {
@@ -119,7 +136,7 @@ export function hashPin(pin: string, existingSaltHex?: string): { hashHex: strin
  * Constant-time PIN verification to mitigate timing side-channels.
  */
 export function verifyPin(pin: string, storedHashHex: string, saltHex: string): boolean {
-  if (!/^\d{6,12}$/.test(pin)) {
+  if (!validateWalletPin(pin).valid) {
     return false;
   }
   const { hashHex } = hashPin(pin, saltHex);
@@ -131,6 +148,40 @@ export function verifyPin(pin: string, storedHashHex: string, saltHex: string): 
     diff |= hashHex.charCodeAt(i) ^ storedHashHex.charCodeAt(i);
   }
   return diff === 0;
+}
+
+/**
+ * Verifies the current PIN, decrypts the AES-256-GCM vault, and re-encrypts it
+ * with a new 6–12 digit PIN using fresh random salts and nonces.
+ */
+export function rotateVaultPin(params: {
+  encryptedVault: EncryptedVaultBlob;
+  currentPin: string;
+  currentPinHashHex: string;
+  currentPinSaltHex: string;
+  newPin: string;
+}): {
+  encryptedVault: EncryptedVaultBlob;
+  pinHashHex: string;
+  pinSaltHex: string;
+  payload: WalletVaultPayload;
+} {
+  if (!verifyPin(params.currentPin, params.currentPinHashHex, params.currentPinSaltHex)) {
+    throw new Error('Current PIN is incorrect');
+  }
+  const check = validateWalletPin(params.newPin);
+  if (!check.valid) {
+    throw new Error(check.reason ?? 'New PIN must be 6 to 12 numeric digits');
+  }
+  const payload = decryptVault(params.encryptedVault, params.currentPin);
+  const encryptedVault = encryptVault(payload, params.newPin);
+  const { hashHex: pinHashHex, saltHex: pinSaltHex } = hashPin(params.newPin);
+  return {
+    encryptedVault,
+    pinHashHex,
+    pinSaltHex,
+    payload,
+  };
 }
 
 export function zeroizeBytes(bytes: Uint8Array | null | undefined): void {

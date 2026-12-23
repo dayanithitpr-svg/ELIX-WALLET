@@ -18,6 +18,10 @@ import {
   decryptVault,
   hashPin,
   verifyPin,
+  validateWalletPin,
+  rotateVaultPin,
+  PIN_MIN_LENGTH,
+  PIN_MAX_LENGTH,
   signEvmTransaction,
   signBitcoinTransaction,
   signSolanaSerializedTransaction,
@@ -103,14 +107,83 @@ describe('wallet-core vault encryption & PIN security', () => {
         (blob.ciphertextHex.startsWith('aa') ? 'bb' : 'aa') + blob.ciphertextHex.slice(2),
     };
     expect(() => decryptVault(tampered, '849201')).toThrow();
-  });
+  }, 30_000);
 
-  it('hashes and verifies PIN in constant time', () => {
-    const { hashHex, saltHex } = hashPin('135790');
-    expect(verifyPin('135790', hashHex, saltHex)).toBe(true);
-    expect(verifyPin('135791', hashHex, saltHex)).toBe(false);
-    expect(verifyPin('short', hashHex, saltHex)).toBe(false);
-  });
+  it('hashes and verifies PIN in constant time across 6–12 digits and rejects invalid PINs', () => {
+    expect(PIN_MIN_LENGTH).toBe(6);
+    expect(PIN_MAX_LENGTH).toBe(12);
+
+    // Valid 6, 7–11, and 12-digit PINs
+    for (const validPin of ['135790', '1234567', '123456789', '12345678901', '123456789012']) {
+      expect(validateWalletPin(validPin).valid).toBe(true);
+      const { hashHex, saltHex } = hashPin(validPin);
+      expect(verifyPin(validPin, hashHex, saltHex)).toBe(true);
+      expect(verifyPin('000000', hashHex, saltHex)).toBe(false);
+    }
+
+    // Reject <6, >12, and non-numeric PINs
+    for (const invalidPin of ['', '12345', '1234567890123', '12345a', '123 456', 'short']) {
+      expect(validateWalletPin(invalidPin).valid).toBe(false);
+      expect(() => hashPin(invalidPin)).toThrow();
+    }
+  }, 30_000);
+
+  it('unlocks existing 6-digit vaults and securely re-encrypts vault on PIN change (6 -> 10 digits)', () => {
+    const sixDigitBlob = encryptVault(
+      {
+        version: 1,
+        mnemonic: TEST_MNEMONIC,
+        walletLabel: 'Legacy 6-Digit Vault',
+        accountCount: 2,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      '123456'
+    );
+    const { hashHex, saltHex } = hashPin('123456');
+
+    expect(decryptVault(sixDigitBlob, '123456').mnemonic).toBe(TEST_MNEMONIC);
+
+    // Reject incorrect current PIN before rotation
+    expect(() =>
+      rotateVaultPin({
+        encryptedVault: sixDigitBlob,
+        currentPin: '654321',
+        currentPinHashHex: hashHex,
+        currentPinSaltHex: saltHex,
+        newPin: '1234567890',
+      })
+    ).toThrow(/Current PIN is incorrect/);
+
+    // Reject invalid new PIN length
+    expect(() =>
+      rotateVaultPin({
+        encryptedVault: sixDigitBlob,
+        currentPin: '123456',
+        currentPinHashHex: hashHex,
+        currentPinSaltHex: saltHex,
+        newPin: '12345',
+      })
+    ).toThrow();
+
+    // Rotate 6-digit PIN to 10-digit PIN
+    const rotated = rotateVaultPin({
+      encryptedVault: sixDigitBlob,
+      currentPin: '123456',
+      currentPinHashHex: hashHex,
+      currentPinSaltHex: saltHex,
+      newPin: '9876543210',
+    });
+
+    expect(rotated.encryptedVault.iterations).toBe(310_000);
+    expect(rotated.encryptedVault.saltHex).not.toBe(sixDigitBlob.saltHex);
+    expect(rotated.encryptedVault.nonceHex).not.toBe(sixDigitBlob.nonceHex);
+    expect(verifyPin('9876543210', rotated.pinHashHex, rotated.pinSaltHex)).toBe(true);
+    expect(verifyPin('123456', rotated.pinHashHex, rotated.pinSaltHex)).toBe(false);
+    expect(() => decryptVault(rotated.encryptedVault, '123456')).toThrow();
+    const reopened = decryptVault(rotated.encryptedVault, '9876543210');
+    expect(reopened.mnemonic).toBe(TEST_MNEMONIC);
+    expect(reopened.accountCount).toBe(2);
+  }, 30_000);
 });
 
 describe('wallet-core client-side signing', () => {

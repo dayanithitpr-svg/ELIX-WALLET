@@ -1,6 +1,9 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'node:http';
+import { isValidTimeframe } from '@wallet/shared';
 import type { MarketService } from '../services/marketService.js';
+import { resolveMarketPair } from '../services/candleProviders.js';
+import { CandleStreamManager } from '../services/candleStreamManager.js';
 import { logger } from '../utils/logger.js';
 
 export interface WsHub {
@@ -11,6 +14,7 @@ export interface WsHub {
 export function attachWebSocketServer(server: Server, marketService: MarketService): WsHub {
   const wss = new WebSocketServer({ server, path: '/ws' });
   const clients = new Set<WebSocket>();
+  const streamManager = new CandleStreamManager(marketService);
 
   wss.on('connection', (socket) => {
     clients.add(socket);
@@ -24,10 +28,45 @@ export function attachWebSocketServer(server: Server, marketService: MarketServi
 
     socket.on('message', async (raw) => {
       try {
-        const msg = JSON.parse(raw.toString()) as { type?: string; coinIds?: string[] };
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          coinIds?: string[];
+          pairId?: string;
+          timeframe?: string;
+        };
         if (msg.type === 'subscribe_prices' && Array.isArray(msg.coinIds)) {
           const prices = await marketService.getSimplePrices(msg.coinIds.slice(0, 25));
           socket.send(JSON.stringify({ event: 'prices', data: prices }));
+          return;
+        }
+        if (
+          msg.type === 'subscribe_candles' &&
+          typeof msg.pairId === 'string' &&
+          typeof msg.timeframe === 'string' &&
+          isValidTimeframe(msg.timeframe)
+        ) {
+          const pair = resolveMarketPair(msg.pairId);
+          if (!pair) {
+            socket.send(
+              JSON.stringify({
+                event: 'stream_status',
+                pairId: msg.pairId,
+                timeframe: msg.timeframe,
+                status: 'OFFLINE',
+                message: 'Unsupported market pair.',
+              })
+            );
+            return;
+          }
+          await streamManager.subscribe(socket, pair, msg.timeframe);
+          return;
+        }
+        if (msg.type === 'unsubscribe_candles') {
+          const tf =
+            typeof msg.timeframe === 'string' && isValidTimeframe(msg.timeframe)
+              ? msg.timeframe
+              : undefined;
+          streamManager.unsubscribe(socket, msg.pairId, tf);
         }
       } catch {
         // Ignore malformed client WS messages
@@ -36,6 +75,7 @@ export function attachWebSocketServer(server: Server, marketService: MarketServi
 
     socket.on('close', () => {
       clients.delete(socket);
+      streamManager.unsubscribe(socket);
     });
   });
 
@@ -76,6 +116,7 @@ export function attachWebSocketServer(server: Server, marketService: MarketServi
     },
     close() {
       clearInterval(timer);
+      streamManager.closeAll();
       wss.close();
     },
   };

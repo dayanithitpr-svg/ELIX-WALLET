@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,11 +7,53 @@ import type { AdapterConfigMap } from '@wallet/adapters';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '../../../../');
+const outerWorkspaceDir = path.resolve(rootDir, '..');
 
-const rawEnv = process.env.NODE_ENV ?? 'development';
-dotenv.config({ path: path.join(rootDir, `.env.${rawEnv}`) });
-dotenv.config({ path: path.join(rootDir, '.env') });
-dotenv.config();
+const rawEnv = (process.env.NODE_ENV ?? 'development').trim() || 'development';
+
+function resolveEnvSearchDirs(): string[] {
+  const dirs: string[] = [];
+  const addDir = (dir: string) => {
+    const resolved = path.resolve(dir);
+    if (!dirs.includes(resolved)) {
+      dirs.push(resolved);
+    }
+  };
+
+  addDir(rootDir);
+  addDir(process.cwd());
+
+  // Support workspaces where .env resides one level above the repository root.
+  if (
+    outerWorkspaceDir !== rootDir &&
+    path.parse(outerWorkspaceDir).root !== outerWorkspaceDir
+  ) {
+    addDir(outerWorkspaceDir);
+  }
+
+  return dirs;
+}
+
+/**
+ * Resolves existing environment files in precedence order (inner repo -> cwd -> outer workspace).
+ */
+export function resolveEnvFilePaths(envName = rawEnv): string[] {
+  const candidates: string[] = [];
+  for (const dir of resolveEnvSearchDirs()) {
+    for (const fileName of [`.env.${envName}`, '.env']) {
+      const candidate = path.join(dir, fileName);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        candidates.push(candidate);
+      }
+    }
+  }
+  return candidates;
+}
+
+export const resolvedEnvFilePaths = resolveEnvFilePaths();
+for (const envPath of resolvedEnvFilePaths) {
+  dotenv.config({ path: envPath });
+}
 
 export type RuntimeEnv = 'development' | 'staging' | 'production' | 'test';
 
@@ -40,6 +83,13 @@ export interface AppConfig {
   googleClientId: string;
   adminUserIds: string[];
   adminEmails: string[];
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpSecure?: boolean;
+  smtpUser?: string;
+  smtpPass?: string;
+  smtpFrom?: string;
+  resendApiKey?: string;
   coingeckoApiKey: string;
   coingeckoTier: 'free' | 'pro';
   zeroxApiKey: string;
@@ -209,6 +259,13 @@ export function loadConfig(): AppConfig {
       .split(',')
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
+    smtpHost: (process.env.SMTP_HOST ?? '').trim(),
+    smtpPort: Number(process.env.SMTP_PORT ?? 587) || 587,
+    smtpSecure: parseBool(process.env.SMTP_SECURE, false),
+    smtpUser: (process.env.SMTP_USER ?? '').trim(),
+    smtpPass: process.env.SMTP_PASS ?? '',
+    smtpFrom: (process.env.SMTP_FROM ?? '').trim(),
+    resendApiKey: (process.env.RESEND_API_KEY ?? '').trim(),
     coingeckoApiKey: process.env.COINGECKO_API_KEY ?? '',
     coingeckoTier: process.env.COINGECKO_API_TIER === 'pro' ? 'pro' : 'free',
     zeroxApiKey: process.env.ZEROX_API_KEY ?? '',

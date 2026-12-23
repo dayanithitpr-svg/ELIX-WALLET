@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   EVM_MAINNET_IDS,
   SUPPORTED_NETWORKS,
+  type CustomTokenConfig,
   type NetworkBalanceResult,
   type NetworkId,
   type PortfolioAssetItem,
@@ -18,6 +19,7 @@ export interface WalletAddressSet {
   solanaAddress?: string;
   includeTestnets?: boolean;
   bitcoinTestnetAddress?: string;
+  customTokens?: CustomTokenConfig[];
 }
 
 async function mapWithConcurrency<T, R>(
@@ -39,8 +41,13 @@ async function mapWithConcurrency<T, R>(
 }
 
 export class PortfolioService {
-  private static readonly PORTFOLIO_CACHE_TTL_SECONDS = 20;
-  private static readonly RPC_CONCURRENCY_LIMIT = 3;
+  private static readonly PORTFOLIO_CACHE_TTL_SECONDS = 30;
+  private static readonly RPC_CONCURRENCY_LIMIT = 11;
+  private static readonly PER_NETWORK_TIMEOUT_MS = 8_500;
+  private readonly inflightRequests = new Map<
+    string,
+    Promise<PortfolioSummary & { change24hPct: number | null }>
+  >();
 
   constructor(
     private readonly registry: BlockchainAdapterRegistry,
@@ -60,6 +67,7 @@ export class PortfolioService {
           sol: addresses.solanaAddress ?? '',
           btcTest: addresses.includeTestnets ? addresses.bitcoinTestnetAddress ?? '' : '',
           includeTestnets: Boolean(addresses.includeTestnets),
+          customTokens: (addresses.customTokens ?? []).map((t) => `${t.networkId}:${t.contractAddress.toLowerCase()}`).sort(),
         })
       )
       .digest('hex');
@@ -75,6 +83,23 @@ export class PortfolioService {
         // Redis unavailable/not ready: fetch live on-chain balances without falling back to stale in-memory balances
       }
     }
+
+    const existingInflight = this.inflightRequests.get(cacheKey);
+    if (existingInflight) {
+      return existingInflight;
+    }
+
+    const workPromise = this.computePortfolio(addresses, cacheKey).finally(() => {
+      this.inflightRequests.delete(cacheKey);
+    });
+    this.inflightRequests.set(cacheKey, workPromise);
+    return workPromise;
+  }
+
+  private async computePortfolio(
+    addresses: WalletAddressSet,
+    cacheKey: string
+  ): Promise<PortfolioSummary & { change24hPct: number | null }> {
 
     const targets: Array<{ networkId: NetworkId; address: string }> = [];
 
@@ -101,10 +126,41 @@ export class PortfolioService {
       }
     }
 
+    const customTokenKeys = new Set(
+      (addresses.customTokens ?? []).map(
+        (t) => `${t.networkId}:${t.contractAddress.toLowerCase()}`
+      )
+    );
+
     const results = await mapWithConcurrency(
       targets,
       PortfolioService.RPC_CONCURRENCY_LIMIT,
-      (t) => this.registry.get(t.networkId).getBalances(t.address)
+      async (t) => {
+        const netCustom = (addresses.customTokens ?? []).filter((ct) => ct.networkId === t.networkId);
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeoutPromise = new Promise<NetworkBalanceResult>((resolve) => {
+            timeoutId = setTimeout(() => {
+              resolve({
+                networkId: t.networkId,
+                address: t.address,
+                status: 'data_unavailable',
+                provider: 'Timeout',
+                lastUpdated: new Date().toISOString(),
+                nativeBalance: null,
+                tokens: [],
+                error: 'RPC balance request timed out',
+              });
+            }, PortfolioService.PER_NETWORK_TIMEOUT_MS);
+          });
+          return await Promise.race([
+            this.registry.get(t.networkId).getBalances(t.address, netCustom),
+            timeoutPromise,
+          ]);
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+      }
     );
 
     const networkStatuses = results.map((r) => ({
@@ -121,7 +177,10 @@ export class PortfolioService {
         allBalances.push({ ...res.nativeBalance, ownerAddress: res.address });
       }
       for (const tok of res.tokens) {
-        if (BigInt(tok.rawBalance || '0') > 0n) {
+        const isExplicitCustom =
+          tok.contractAddress &&
+          customTokenKeys.has(`${tok.networkId}:${tok.contractAddress.toLowerCase()}`);
+        if (BigInt(tok.rawBalance || '0') > 0n || isExplicitCustom) {
           allBalances.push({ ...tok, ownerAddress: res.address });
         }
       }
@@ -218,13 +277,12 @@ export class PortfolioService {
         ? Number((weightedChangeNumerator / totalUsd).toFixed(2))
         : null;
 
-    // Persist snapshot to PostgreSQL portfolio_cache if configured
+    // Persist snapshot to PostgreSQL portfolio_cache in parallel without blocking response
     if (this.stores?.db.pool && allBalances.length > 0) {
-      for (let i = 0; i < allBalances.length; i++) {
-        const b = allBalances[i]!;
-        const a = assets[i]!;
-        this.stores.db
-          .query(
+      void Promise.allSettled(
+        allBalances.map((b, i) => {
+          const a = assets[i]!;
+          return this.stores!.db.query(
             `INSERT INTO portfolio_cache (wallet_address, network_id, contract_address, symbol, raw_balance, formatted_balance, price_usd, price_inr, value_usd, value_inr, provider)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
@@ -240,9 +298,9 @@ export class PortfolioService {
               a.valueInr,
               priceRes.provider,
             ]
-          )
-          .catch(() => undefined);
-      }
+          );
+        })
+      );
     }
 
     const summary: PortfolioSummary & { change24hPct: number | null } = {

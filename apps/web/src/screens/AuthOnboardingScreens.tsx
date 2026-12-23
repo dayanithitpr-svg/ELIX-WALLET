@@ -1,35 +1,84 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   createVerificationChallenge,
   generateMnemonicPhrase,
   validateMnemonicPhrase,
+  validateWalletPin,
   verifyChallengeAnswers,
 } from '@wallet/core';
-import { Shield, KeyRound, Download, PlusCircle, CheckCircle2, AlertTriangle } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  KeyRound,
+  Lock,
+  PlusCircle,
+  Shield,
+} from 'lucide-react';
 import { useWallet } from '../state/WalletContext';
-import { apiClient } from '../services/apiClient';
+import { formatUserError } from '../utils/presentation';
+import { detectWebAuthnSupport, type WebAuthnSupportInfo } from '../utils/webauthn';
+import { BiometricLoginButton } from '../components/ui/BiometricLoginButton';
+import { FormField } from '../components/ui/FormField';
+import { PinInput, PIN_MIN_LENGTH, validatePinInput } from '../components/ui/PinInput';
+import { StatusBadge } from '../components/ui/StatusBadge';
+import { AccountPasswordPanel } from '../components/AccountPasswordPanel';
+
+function AuthHeader({
+  title,
+  subtitle,
+  onBack,
+}: {
+  title: string;
+  subtitle?: string;
+  onBack?: () => void;
+}) {
+  return (
+    <div style={{ marginBottom: 20 }}>
+      {onBack && (
+        <button
+          type="button"
+          className="btn btn-sm btn-ghost"
+          onClick={onBack}
+          style={{ paddingLeft: 4, marginBottom: 10 }}
+        >
+          <ArrowLeft size={15} /> Back
+        </button>
+      )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+        <div className="brand-mark">
+          <Shield size={18} />
+        </div>
+        <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--accent)', letterSpacing: '0.04em' }}>
+          ELIX WALLET
+        </span>
+      </div>
+      <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, letterSpacing: '-0.02em' }}>{title}</h1>
+      {subtitle && (
+        <p style={{ margin: '6px 0 0', fontSize: 14, color: 'var(--text-secondary)' }}>{subtitle}</p>
+      )}
+    </div>
+  );
+}
 
 export function SplashScreen() {
   return (
-    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24 }}>
+    <div className="auth-shell">
       <div style={{ textAlign: 'center' }}>
         <div
-          style={{
-            width: 72,
-            height: 72,
-            borderRadius: 20,
-            background: 'var(--accent-soft)',
-            color: 'var(--accent)',
-            display: 'grid',
-            placeItems: 'center',
-            margin: '0 auto 16px',
-          }}
+          className="brand-mark"
+          style={{ width: 64, height: 64, borderRadius: 18, margin: '0 auto 16px' }}
         >
-          <Shield size={38} />
+          <Shield size={32} />
         </div>
-        <h1 style={{ margin: 0, fontSize: 28 }}>ELIX WALLET</h1>
-        <p style={{ color: 'var(--text-secondary)', marginTop: 8 }}>
-          Multi-Chain Crypto Wallet · One Wallet. Multiple Chains. Complete Control.
+        <h1 style={{ margin: 0, fontSize: 26, fontWeight: 700, letterSpacing: '-0.02em' }}>
+          ELIX WALLET
+        </h1>
+        <p style={{ color: 'var(--text-secondary)', marginTop: 8, fontSize: 14 }}>
+          One Wallet. Multiple Chains. Complete Control.
         </p>
       </div>
     </div>
@@ -39,47 +88,49 @@ export function SplashScreen() {
 export function OnboardingScreen() {
   const { setScreen } = useWallet();
   return (
-    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24 }}>
-      <div className="card" style={{ maxWidth: 540, width: '100%' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 14 }}>
-          <Shield size={32} color="var(--accent)" />
-          <div>
-            <h1 style={{ margin: 0, fontSize: 24 }}>Welcome to ELIX WALLET</h1>
-            <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-              Multi-Chain Crypto Wallet · One Wallet. Multiple Chains. Complete Control.
-            </div>
-          </div>
-        </div>
+    <div className="auth-shell">
+      <div className="auth-card auth-card-wide">
+        <AuthHeader
+          title="Welcome to ELIX WALLET"
+          subtitle="A self-custody multi-chain wallet built for everyday clarity and security."
+        />
 
         <div
+          className="card-subtle"
           style={{
-            background: 'var(--bg-elevated)',
-            borderRadius: 12,
-            padding: 14,
             fontSize: 13,
             color: 'var(--text-secondary)',
-            lineHeight: 1.6,
-            marginBottom: 20,
+            lineHeight: 1.7,
+            marginBottom: 22,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
           }}
         >
-          <div>• Private keys & BIP-39 seed phrases are generated and encrypted strictly on your device (AES-256-GCM).</div>
-          <div>• Supports Ethereum, BSC, Polygon, Arbitrum, Optimism, Avalanche, Bitcoin (Native SegWit), and Solana.</div>
-          <div>• Real on-chain RPCs, CoinGecko USD/INR market data, 0x/1inch/Jupiter swaps, and LI.FI bridging.</div>
+          <div>• Recovery phrases and private keys are generated and encrypted strictly on your device.</div>
+          <div>• Manage Ethereum, BNB Chain, Polygon, Arbitrum, Optimism, Avalanche, Bitcoin, and Solana.</div>
+          <div>• Track live portfolio balances, market prices, and transaction activity in USD or INR.</div>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <button className="btn btn-primary" onClick={() => setScreen('create-wallet')}>
-            <PlusCircle size={18} /> Create New Wallet
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setScreen('create-wallet')}
+          >
+            <PlusCircle size={17} /> Create New Wallet
           </button>
-          <button className="btn" onClick={() => setScreen('import-wallet')}>
-            <Download size={18} /> Import Existing Recovery Phrase
+          <button type="button" className="btn" onClick={() => setScreen('import-wallet')}>
+            <Download size={17} /> Import Existing Recovery Phrase
           </button>
-          <button className="btn" onClick={() => setScreen('login')}>
-            <KeyRound size={18} /> Sign In / Unlock Existing Vault
-          </button>
-          <button className="btn" onClick={() => setScreen('register')}>
-            <PlusCircle size={18} /> Register ELIX Account
-          </button>
+          <div className="grid-2" style={{ marginTop: 4 }}>
+            <button type="button" className="btn" onClick={() => setScreen('login')}>
+              <KeyRound size={16} /> Unlock / Sign In
+            </button>
+            <button type="button" className="btn" onClick={() => setScreen('register')}>
+              <PlusCircle size={16} /> Create Account
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -90,7 +141,12 @@ export function LoginScreen() {
   const {
     hasVault,
     isUnlocked,
+    unlockVaultWithPin,
     unlockWithPin,
+    authenticateBiometrics,
+    biometricEnabled,
+    biometricCredentials,
+    pinCooldownUntil,
     setScreen,
     authUser,
     authLoading,
@@ -98,17 +154,100 @@ export function LoginScreen() {
     logoutAccount,
   } = useWallet();
   const [pin, setPin] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
+  const [bioSupport, setBioSupport] = useState<WebAuthnSupportInfo | null>(null);
+  const [bioBusy, setBioBusy] = useState(false);
+  const [bioVerified, setBioVerified] = useState(false);
+  const [bioFeedback, setBioFeedback] = useState<{ tone: 'info' | 'warn' | 'danger' | 'ok'; message: string } | null>(null);
+  const [showAccountAuth, setShowAccountAuth] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [cooldownRemaining, setCooldownRemaining] = useState(0);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authMsg, setAuthMsg] = useState<string | null>(null);
+  const [forgotOpen, setForgotOpen] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    detectWebAuthnSupport()
+      .then((info) => {
+        if (mounted) setBioSupport(info);
+      })
+      .catch(() => {
+        if (mounted) {
+          setBioSupport({ supported: false, platformAvailable: false, deviceLabel: 'Current Device' });
+        }
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const syncRemaining = () => {
+      if (!pinCooldownUntil) {
+        setCooldownRemaining(0);
+        return;
+      }
+      const secs = Math.max(0, Math.ceil((pinCooldownUntil - Date.now()) / 1000));
+      setCooldownRemaining(secs);
+    };
+    syncRemaining();
+    if (!pinCooldownUntil) return;
+    const timer = setInterval(syncRemaining, 1000);
+    return () => clearInterval(timer);
+  }, [pinCooldownUntil]);
+
+  const attemptPinUnlock = (candidatePin: string) => {
+    if (unlocking || cooldownRemaining > 0) return;
+    const pinCheck = validatePinInput(candidatePin);
+    if (!pinCheck.valid) {
+      setError(pinCheck.message ?? 'Enter a valid 6 to 12 digit numeric PIN.');
+      return;
+    }
+    setError(null);
+    setUnlocking(true);
+    try {
+      const result = unlockVaultWithPin
+        ? unlockVaultWithPin(candidatePin)
+        : { ok: unlockWithPin(candidatePin), message: 'Invalid PIN. Please check your PIN and try again.' };
+      if (!result.ok) {
+        setPin('');
+        setError(result.message ?? 'Incorrect PIN. Please try again.');
+      }
+    } finally {
+      setUnlocking(false);
+    }
+  };
 
   const handleUnlock = (e: React.FormEvent) => {
     e.preventDefault();
+    attemptPinUnlock(pin);
+  };
+
+  const handleBiometrics = async () => {
+    if (!authenticateBiometrics) return;
     setError(null);
-    if (!unlockWithPin(pin)) {
-      setError('Invalid PIN. Unable to decrypt local wallet vault.');
+    setBioFeedback(null);
+    setBioBusy(true);
+    try {
+      const res = await authenticateBiometrics();
+      if (res.status === 'unlocked') {
+        setBioVerified(true);
+        return;
+      }
+      if (res.status === 'verified_needs_pin') {
+        setBioVerified(true);
+        setBioFeedback({ tone: 'ok', message: res.message });
+        return;
+      }
+      setBioFeedback({
+        tone: res.status === 'cancelled' || res.status === 'timeout' || res.status === 'expired' ? 'warn' : 'danger',
+        message: res.message,
+      });
+    } finally {
+      setBioBusy(false);
     }
   };
 
@@ -124,107 +263,194 @@ export function LoginScreen() {
     try {
       const user = await loginAccount(trimmedEmail, password);
       setPassword('');
-      setAuthMsg(`Signed in as ${user.email}. Wallet keys remain strictly local.`);
+      setAuthMsg(`Signed in as ${user.email}.`);
       if (isUnlocked) {
         setScreen('home');
       }
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign-in failed');
+      setAuthError(formatUserError(err, 'Unable to sign in. Please try again.'));
     }
   };
 
   return (
-    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24 }}>
-      <div className="card" style={{ maxWidth: 460, width: '100%' }}>
-        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--accent)', letterSpacing: '0.05em', marginBottom: 4 }}>
-          ELIX WALLET
-        </div>
-        <h2 style={{ marginTop: 0 }}>Unlock & Account Sign-In</h2>
+    <div className="auth-shell">
+      <div className="auth-card">
+        <AuthHeader
+          title="Unlock ELIX WALLET"
+          subtitle="Authenticate with your device biometrics or enter your 6–12 digit wallet PIN."
+          onBack={!hasVault ? () => setScreen('onboarding') : undefined}
+        />
+
         {hasVault ? (
-          <form onSubmit={handleUnlock} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <label style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-              Enter Wallet PIN (decrypts local AES-256-GCM vault)
-            </label>
-            <input
-              className="input mono"
-              type="password"
-              inputMode="numeric"
-              placeholder="6+ digit PIN"
-              value={pin}
-              onChange={(e) => setPin(e.target.value)}
-            />
-            {error && <div className="badge badge-danger">{error}</div>}
-            <button className="btn btn-primary" type="submit">
-              Unlock Wallet
-            </button>
-          </form>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                Device Authentication
+              </div>
+              <BiometricLoginButton
+                support={bioSupport}
+                enrolledOnThisDevice={Boolean(biometricEnabled)}
+                otherDevicesCount={Math.max(
+                  0,
+                  (biometricCredentials?.length ?? 0) - (biometricEnabled ? 1 : 0)
+                )}
+                busy={bioBusy}
+                verified={bioVerified}
+                onClick={handleBiometrics}
+              />
+              {bioFeedback && !bioVerified && (
+                <StatusBadge tone={bioFeedback.tone}>{bioFeedback.message}</StatusBadge>
+              )}
+            </div>
+
+            <form onSubmit={handleUnlock} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <PinInput
+                id="unlock-pin"
+                label={bioVerified ? 'Confirm 6–12 Digit PIN to Decrypt Vault' : '6–12 Digit Wallet PIN'}
+                value={pin}
+                disabled={unlocking || cooldownRemaining > 0}
+                error={Boolean(error)}
+                autoFocus={!biometricEnabled || bioVerified}
+                onSubmit={() => attemptPinUnlock(pin)}
+                onChange={(next) => {
+                  setError(null);
+                  setPin(next);
+                }}
+              />
+
+              {cooldownRemaining > 0 && (
+                <StatusBadge tone="warn">
+                  Unlock temporarily paused. Try again in {cooldownRemaining}s.
+                </StatusBadge>
+              )}
+
+              {error && cooldownRemaining === 0 && (
+                <StatusBadge tone="danger">
+                  <AlertTriangle size={14} /> {error}
+                </StatusBadge>
+              )}
+
+              <button
+                className="btn btn-primary"
+                type="submit"
+                disabled={unlocking || cooldownRemaining > 0 || pin.length < PIN_MIN_LENGTH}
+              >
+                <Lock size={16} /> {unlocking ? 'Unlocking Wallet...' : 'Unlock with Wallet PIN'}
+              </button>
+            </form>
+          </div>
         ) : (
-          <div style={{ marginBottom: 16 }}>
-            <p style={{ color: 'var(--text-secondary)', fontSize: 14 }}>
-              No local encrypted wallet vault found on this browser.
+          <div className="card-subtle" style={{ marginBottom: 16 }}>
+            <p style={{ color: 'var(--text-secondary)', fontSize: 13, margin: '0 0 12px' }}>
+              No wallet has been set up on this browser yet. Create a new wallet or import an existing recovery phrase.
             </p>
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-              <button className="btn btn-primary" type="button" onClick={() => setScreen('create-wallet')}>
+              <button
+                className="btn btn-primary btn-sm"
+                type="button"
+                onClick={() => setScreen('create-wallet')}
+              >
                 Create Wallet
               </button>
-              <button className="btn" type="button" onClick={() => setScreen('import-wallet')}>
+              <button
+                className="btn btn-sm"
+                type="button"
+                onClick={() => setScreen('import-wallet')}
+              >
                 Import Wallet
               </button>
             </div>
           </div>
         )}
 
-        <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '20px 0' }} />
+        <hr style={{ border: 'none', borderTop: '1px solid var(--border)', margin: '20px 0 14px' }} />
 
-        <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 10 }}>
-          Account Sign-In (Preferences, Alerts & Audit History — Never Controls Private Keys)
-        </div>
-        {authUser ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div className="badge badge-ok">
-              Signed in as {authUser.email} ({authUser.role})
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {isUnlocked && (
-                <button className="btn btn-primary" type="button" onClick={() => setScreen('home')}>
-                  Open Dashboard
-                </button>
-              )}
-              <button className="btn" type="button" disabled={authLoading} onClick={() => logoutAccount()}>
-                {authLoading ? 'Signing out...' : 'Sign Out'}
-              </button>
-            </div>
+        <button
+          type="button"
+          className="btn btn-sm btn-ghost"
+          style={{ width: '100%', justifyContent: 'space-between', padding: '6px 4px' }}
+          aria-expanded={showAccountAuth}
+          onClick={() => setShowAccountAuth((v) => !v)}
+        >
+          <span>Optional ELIX Account Sign-In {authUser ? `(${authUser.email})` : ''}</span>
+          {showAccountAuth ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+        </button>
+
+        {showAccountAuth && (
+          <div style={{ marginTop: 12 }}>
+            {authUser ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <StatusBadge tone="ok">Signed in as {authUser.email}</StatusBadge>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {isUnlocked && (
+                    <button className="btn btn-primary btn-sm" type="button" onClick={() => setScreen('home')}>
+                      Open Dashboard
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    disabled={authLoading}
+                    onClick={() => logoutAccount()}
+                  >
+                    {authLoading ? 'Signing out...' : 'Sign Out'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleAccountLogin} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <input
+                  className="input"
+                  type="email"
+                  autoComplete="email"
+                  placeholder="Email address"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                />
+                <input
+                  className="input"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Account password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ padding: '2px 0', color: 'var(--accent)', fontSize: 12 }}
+                    onClick={() => setForgotOpen((v) => !v)}
+                  >
+                    Forgot Password?
+                  </button>
+                </div>
+                {forgotOpen && (
+                  <AccountPasswordPanel
+                    authEmail={email.trim() || null}
+                    isSignedInEmailAccount={false}
+                    initialShowForgot
+                    onResetCompleted={() => setAuthMsg('Password reset complete. Sign in with your new password.')}
+                  />
+                )}
+                {authError && <StatusBadge tone="danger">{authError}</StatusBadge>}
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    type="submit"
+                    disabled={authLoading || !email.trim() || !password}
+                  >
+                    {authLoading ? 'Signing in...' : 'Sign In'}
+                  </button>
+                  <button className="btn btn-sm" type="button" onClick={() => setScreen('register')}>
+                    Create Account
+                  </button>
+                </div>
+              </form>
+            )}
+            {authMsg && <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 8 }}>{authMsg}</p>}
           </div>
-        ) : (
-          <form onSubmit={handleAccountLogin} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <input
-              className="input"
-              type="email"
-              autoComplete="email"
-              placeholder="Email address"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
-            <input
-              className="input"
-              type="password"
-              autoComplete="current-password"
-              placeholder="Account password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-            {authError && <div className="badge badge-danger">{authError}</div>}
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className="btn btn-primary" type="submit" disabled={authLoading || !email.trim() || !password}>
-                {authLoading ? 'Signing in...' : 'Sign In'}
-              </button>
-              <button className="btn" type="button" onClick={() => setScreen('register')}>
-                Create Account
-              </button>
-            </div>
-          </form>
         )}
-        {authMsg && <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 8 }}>{authMsg}</p>}
       </div>
     </div>
   );
@@ -249,7 +475,12 @@ export function RegisterScreen() {
       setError('Please enter a valid email address.');
       return;
     }
-    if (password.length < 8 || !/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password)) {
+    if (
+      password.length < 8 ||
+      !/[A-Z]/.test(password) ||
+      !/[a-z]/.test(password) ||
+      !/[0-9]/.test(password)
+    ) {
       setError('Password must be 8+ characters and include uppercase, lowercase, and a number.');
       return;
     }
@@ -269,77 +500,100 @@ export function RegisterScreen() {
         setScreen('login');
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Registration failed');
+      setError(formatUserError(err, 'Unable to create account. Please try again.'));
     }
   };
 
   return (
-    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24 }}>
-      <form className="card" style={{ maxWidth: 460, width: '100%' }} onSubmit={handleRegister}>
-        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--accent)', letterSpacing: '0.05em', marginBottom: 4 }}>
-          ELIX WALLET
-        </div>
-        <h2 style={{ marginTop: 0 }}>Create ELIX Account</h2>
-        <p style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-          Optional account for saved preferences, price alerts, and audit logs. Private keys stay encrypted solely on your device.
-        </p>
+    <div className="auth-shell">
+      <form className="auth-card" onSubmit={handleRegister}>
+        <AuthHeader
+          title="Create ELIX Account"
+          subtitle="Optional account for saved preferences and price alerts. Your wallet keys never leave this device."
+          onBack={() => setScreen(hasVault ? 'login' : 'onboarding')}
+        />
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <input
-            className="input"
-            type="text"
-            placeholder="Display Name (optional)"
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-          />
-          <input
-            className="input"
-            type="email"
-            autoComplete="email"
-            placeholder="Email address"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-          />
-          <input
-            className="input"
-            type="password"
-            autoComplete="new-password"
-            placeholder="Password (8+ chars, upper, lower, number)"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-          <input
-            className="input"
-            type="password"
-            autoComplete="new-password"
-            placeholder="Confirm password"
-            value={confirmPassword}
-            onChange={(e) => setConfirmPassword(e.target.value)}
-          />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <FormField label="Display Name (optional)" htmlFor="reg-name">
+            <input
+              id="reg-name"
+              className="input"
+              type="text"
+              placeholder="e.g. Alex"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+            />
+          </FormField>
+          <FormField label="Email Address" htmlFor="reg-email">
+            <input
+              id="reg-email"
+              className="input"
+              type="email"
+              autoComplete="email"
+              placeholder="you@example.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+            />
+          </FormField>
+          <FormField
+            label="Password"
+            hint="At least 8 characters with uppercase, lowercase, and a number"
+            htmlFor="reg-pass"
+          >
+            <input
+              id="reg-pass"
+              className="input"
+              type="password"
+              autoComplete="new-password"
+              placeholder="Create a strong password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </FormField>
+          <FormField label="Confirm Password" htmlFor="reg-confirm">
+            <input
+              id="reg-confirm"
+              className="input"
+              type="password"
+              autoComplete="new-password"
+              placeholder="Re-enter password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+            />
+          </FormField>
         </div>
 
         {error && (
-          <div className="badge badge-danger" style={{ marginTop: 12 }}>
-            <AlertTriangle size={14} /> {error}
+          <div style={{ marginTop: 14 }}>
+            <StatusBadge tone="danger">
+              <AlertTriangle size={14} /> {error}
+            </StatusBadge>
           </div>
         )}
         {successMsg && (
-          <div className="badge badge-ok" style={{ marginTop: 12 }}>
-            <CheckCircle2 size={14} /> {successMsg}
+          <div style={{ marginTop: 14 }}>
+            <StatusBadge tone="ok">
+              <CheckCircle2 size={14} /> {successMsg}
+            </StatusBadge>
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 10, marginTop: 16, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 10, marginTop: 18, flexWrap: 'wrap' }}>
           <button className="btn btn-primary" type="submit" disabled={authLoading}>
             {authLoading ? 'Creating Account...' : 'Create Account'}
           </button>
           <button className="btn" type="button" onClick={() => setScreen('login')}>
-            Back to Sign In
+            Sign In Instead
           </button>
           {!hasVault && successMsg && (
-            <button className="btn" type="button" onClick={() => setScreen('create-wallet')}>
-              Create Wallet
-            </button>
+            <>
+              <button className="btn btn-primary" type="button" onClick={() => setScreen('create-wallet')}>
+                Create Wallet
+              </button>
+              <button className="btn" type="button" onClick={() => setScreen('import-wallet')}>
+                Import Wallet
+              </button>
+            </>
           )}
         </div>
       </form>
@@ -361,47 +615,61 @@ export function CreateWalletScreen() {
   const words = mnemonic.split(' ');
 
   return (
-    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24 }}>
-      <div className="card" style={{ maxWidth: 620, width: '100%' }}>
-        <h2 style={{ marginTop: 0 }}>Create New Non-Custodial Wallet</h2>
-        <p style={{ color: 'var(--text-secondary)', fontSize: 14 }}>
-          Write down your recovery phrase offline. Never share it with anyone or enter it into untrusted sites.
-        </p>
+    <div className="auth-shell">
+      <div className="auth-card auth-card-wide">
+        <AuthHeader
+          title="Back Up Recovery Phrase"
+          subtitle="Write these words down in order and store them offline. Anyone with this phrase controls your funds."
+          onBack={() => setScreen('onboarding')}
+        />
 
         <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
           <button
-            className={`btn ${wordCount === 12 ? 'btn-primary' : ''}`}
+            type="button"
+            className={`btn btn-sm ${wordCount === 12 ? 'btn-primary' : ''}`}
             onClick={() => regenerate(12)}
           >
             12 Words
           </button>
           <button
-            className={`btn ${wordCount === 24 ? 'btn-primary' : ''}`}
+            type="button"
+            className={`btn btn-sm ${wordCount === 24 ? 'btn-primary' : ''}`}
             onClick={() => regenerate(24)}
           >
             24 Words
           </button>
         </div>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(3, 1fr)',
-            gap: 8,
-            padding: 14,
-            borderRadius: 12,
-            background: 'var(--bg-primary)',
-            border: '1px solid var(--border)',
-          }}
-        >
+        <div className="card-subtle seed-grid">
           {words.map((w, i) => (
-            <div key={i} className="mono" style={{ fontSize: 13 }}>
-              <span style={{ color: 'var(--text-muted)' }}>{i + 1}.</span> {w}
+            <div
+              key={i}
+              className="mono"
+              style={{
+                fontSize: 13,
+                padding: '6px 8px',
+                borderRadius: 8,
+                background: 'var(--bg-card)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <span style={{ color: 'var(--text-muted)', marginRight: 6 }}>{i + 1}.</span>
+              <span>{w}</span>
             </div>
           ))}
         </div>
 
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '16px 0', fontSize: 13 }}>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            margin: '16px 0',
+            fontSize: 13,
+            color: 'var(--text-secondary)',
+            cursor: 'pointer',
+          }}
+        >
           <input
             type="checkbox"
             checked={acknowledged}
@@ -410,11 +678,9 @@ export function CreateWalletScreen() {
           I have securely backed up my recovery phrase offline.
         </label>
 
-        <div style={{ display: 'flex', gap: 10 }}>
-          <button className="btn" onClick={() => setScreen('onboarding')}>
-            Back
-          </button>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <button
+            type="button"
             className="btn btn-primary"
             disabled={!acknowledged}
             onClick={() => {
@@ -436,6 +702,7 @@ export function VerifyPhraseScreen() {
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const challenge = useMemo(
     () => (pendingMnemonic ? createVerificationChallenge(pendingMnemonic, 3) : []),
@@ -444,11 +711,20 @@ export function VerifyPhraseScreen() {
 
   if (!pendingMnemonic) {
     return (
-      <div style={{ padding: 32 }}>
-        <p>No pending recovery phrase found.</p>
-        <button className="btn btn-primary" onClick={() => setScreen('create-wallet')}>
-          Start Wallet Creation
-        </button>
+      <div className="auth-shell">
+        <div className="auth-card">
+          <AuthHeader title="Recovery Verification" />
+          <p style={{ color: 'var(--text-secondary)', fontSize: 14 }}>
+            No pending recovery phrase found. Start wallet creation to generate a new phrase.
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setScreen('create-wallet')}
+          >
+            Start Wallet Creation
+          </button>
+        </div>
       </div>
     );
   }
@@ -460,79 +736,77 @@ export function VerifyPhraseScreen() {
       setError('One or more verification words do not match your recovery phrase.');
       return;
     }
-    if (!/^\d{6,12}$/.test(pin)) {
-      setError('PIN must be 6 to 12 digits.');
+    const pinCheck = validateWalletPin(pin);
+    if (!pinCheck.valid) {
+      setError(pinCheck.reason ?? 'Wallet PIN must be 6 to 12 numeric digits.');
       return;
     }
     if (pin !== confirmPin) {
       setError('PIN confirmation does not match.');
       return;
     }
-    await saveNewVault(pendingMnemonic, pin, 'Main Wallet');
-    setScreen('home');
+    setSaving(true);
+    try {
+      await saveNewVault(pendingMnemonic, pin, 'Main Wallet');
+      setScreen('home');
+    } catch (err) {
+      setError(formatUserError(err, 'Unable to initialize local wallet.'));
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24 }}>
-      <form className="card" style={{ maxWidth: 520, width: '100%' }} onSubmit={handleFinish}>
-        <h2 style={{ marginTop: 0 }}>Verify Recovery Phrase & Set PIN</h2>
-        <p style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-          Confirm the requested words from your phrase and set a device PIN to encrypt your local vault.
-        </p>
+    <div className="auth-shell">
+      <form className="auth-card" onSubmit={handleFinish}>
+        <AuthHeader
+          title="Verify Phrase & Set PIN"
+          subtitle="Confirm the requested words and choose a device PIN to protect your wallet."
+          onBack={() => setScreen('create-wallet')}
+        />
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 16 }}>
           {challenge.map((c) => (
-            <div key={c.index}>
-              <label style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Word #{c.index + 1}
-              </label>
+            <FormField key={c.index} label={`Word #${c.index + 1}`} htmlFor={`word-${c.index}`}>
               <input
+                id={`word-${c.index}`}
                 className="input mono"
                 value={answers[c.index] ?? ''}
                 onChange={(e) => setAnswers({ ...answers, [c.index]: e.target.value })}
                 placeholder={`Enter word #${c.index + 1}`}
               />
-            </div>
+            </FormField>
           ))}
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
-          <div>
-            <label style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Wallet PIN (6-12 digits)</label>
-            <input
-              className="input mono"
-              type="password"
-              inputMode="numeric"
-              value={pin}
-              onChange={(e) => setPin(e.target.value)}
-            />
-          </div>
-          <div>
-            <label style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Confirm PIN</label>
-            <input
-              className="input mono"
-              type="password"
-              inputMode="numeric"
-              value={confirmPin}
-              onChange={(e) => setConfirmPin(e.target.value)}
-            />
-          </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginBottom: 16 }}>
+          <PinInput
+            id="verify-pin"
+            label="Create 6–12 Digit Wallet PIN"
+            value={pin}
+            error={Boolean(error && pin.length < PIN_MIN_LENGTH)}
+            onChange={setPin}
+          />
+          <PinInput
+            id="verify-pin-confirm"
+            label="Confirm 6–12 Digit PIN"
+            value={confirmPin}
+            error={Boolean(error && pin !== confirmPin)}
+            onChange={setConfirmPin}
+          />
         </div>
 
         {error && (
-          <div className="badge badge-danger" style={{ marginBottom: 12 }}>
-            <AlertTriangle size={14} /> {error}
+          <div style={{ marginBottom: 14 }}>
+            <StatusBadge tone="danger">
+              <AlertTriangle size={14} /> {error}
+            </StatusBadge>
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 10 }}>
-          <button type="button" className="btn" onClick={() => setScreen('create-wallet')}>
-            Back
-          </button>
-          <button type="submit" className="btn btn-primary">
-            <CheckCircle2 size={16} /> Encrypt & Open Wallet
-          </button>
-        </div>
+        <button type="submit" className="btn btn-primary" disabled={saving}>
+          <CheckCircle2 size={16} /> {saving ? 'Creating Wallet...' : 'Encrypt & Open Wallet'}
+        </button>
       </form>
     </div>
   );
@@ -544,69 +818,78 @@ export function ImportWalletScreen() {
   const [pin, setPin] = useState('');
   const [label, setLabel] = useState('Imported Wallet');
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     if (!validateMnemonicPhrase(phrase)) {
-      setError('Invalid BIP-39 recovery phrase checksum or word list.');
+      setError('Invalid recovery phrase. Check word spelling and order.');
       return;
     }
-    if (!/^\d{6,12}$/.test(pin)) {
-      setError('PIN must be 6 to 12 digits.');
+    const pinCheck = validateWalletPin(pin);
+    if (!pinCheck.valid) {
+      setError(pinCheck.reason ?? 'Wallet PIN must be 6 to 12 numeric digits.');
       return;
     }
-    await saveNewVault(phrase.trim().toLowerCase().replace(/\s+/g, ' '), pin, label);
-    setScreen('home');
+    setSaving(true);
+    try {
+      await saveNewVault(phrase.trim().toLowerCase().replace(/\s+/g, ' '), pin, label.trim() || 'Imported Wallet');
+      setScreen('home');
+    } catch (err) {
+      setError(formatUserError(err, 'Unable to import wallet.'));
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24 }}>
-      <form className="card" style={{ maxWidth: 540, width: '100%' }} onSubmit={handleImport}>
-        <h2 style={{ marginTop: 0 }}>Import Existing Wallet</h2>
-        <p style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-          Your 12 or 24-word recovery phrase is processed locally in your browser and never sent to any server.
-        </p>
+    <div className="auth-shell">
+      <form className="auth-card auth-card-wide" onSubmit={handleImport}>
+        <AuthHeader
+          title="Import Existing Wallet"
+          subtitle="Your 12 or 24-word recovery phrase stays strictly on this device."
+          onBack={() => setScreen('onboarding')}
+        />
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div>
-            <label style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Wallet Label</label>
-            <input className="input" value={label} onChange={(e) => setLabel(e.target.value)} />
-          </div>
-          <div>
-            <label style={{ fontSize: 12, color: 'var(--text-secondary)' }}>BIP-39 Recovery Phrase</label>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <FormField label="Wallet Label" htmlFor="import-label">
+            <input
+              id="import-label"
+              className="input"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+          </FormField>
+          <FormField label="Recovery Phrase (12 or 24 words)" htmlFor="import-phrase">
             <textarea
+              id="import-phrase"
               className="textarea mono"
               rows={3}
               placeholder="word1 word2 word3 ..."
               value={phrase}
               onChange={(e) => setPhrase(e.target.value)}
             />
-          </div>
-          <div>
-            <label style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Set Device PIN (6-12 digits)</label>
-            <input
-              className="input mono"
-              type="password"
-              inputMode="numeric"
-              value={pin}
-              onChange={(e) => setPin(e.target.value)}
-            />
-          </div>
+          </FormField>
+          <PinInput
+            id="import-pin"
+            label="Set 6–12 Digit Device PIN"
+            value={pin}
+            onChange={setPin}
+          />
         </div>
 
         {error && (
-          <div className="badge badge-danger" style={{ marginTop: 12 }}>
-            {error}
+          <div style={{ marginTop: 14 }}>
+            <StatusBadge tone="danger">
+              <AlertTriangle size={14} /> {error}
+            </StatusBadge>
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 10, marginTop: 16 }}>
-          <button type="button" className="btn" onClick={() => setScreen('onboarding')}>
-            Back
-          </button>
-          <button type="submit" className="btn btn-primary">
-            Restore & Encrypt Vault
+        <div style={{ marginTop: 18 }}>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving ? 'Restoring...' : 'Restore & Encrypt Wallet'}
           </button>
         </div>
       </form>

@@ -1,11 +1,17 @@
 import * as bitcoin from 'bitcoinjs-lib';
 import {
+  formatProviderFailures,
   getExplorerTxUrl,
+  maskUrlsInText,
+  sanitizeErrorMessage,
+  sanitizeUpstreamResponseBody,
   SUPPORTED_NETWORKS,
+  type CustomTokenConfig,
   type FeeEstimate,
   type NetworkBalanceResult,
   type NetworkId,
   type NormalizedTransaction,
+  type ProviderFailureRecord,
   type ProviderResponse,
   type TransactionStatus,
 } from '@wallet/shared';
@@ -53,13 +59,42 @@ const BTC_MAINNET_GENESIS_HASH = '000000000019d6689c085ae165831e934ff763ae46a2a6
 const BTC_TESTNET_GENESIS_HASH = '000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943';
 const BTC_VERIFY_CACHE_TTL_MS = 300_000;
 
-function sanitizeEsploraError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err ?? 'Esplora request failed');
-  return msg.replace(/([?&](?:api-key|apikey|api_key|key|token)=)[^&\s"'`]+/gi, '$1[REDACTED]');
+function sanitizeEsploraError(err: unknown, fallback = 'Esplora request failed'): string {
+  return maskUrlsInText(sanitizeErrorMessage(err, undefined, fallback));
 }
 
 function formatSatsToBtc(sats: number): string {
   return (sats / SATOSHIS_PER_BTC).toFixed(8).replace(/\.?0+$/, '') || '0';
+}
+
+interface FallbackFetchOptions<T> {
+  init?: RequestInit;
+  responseType?: 'json' | 'text';
+  validate?: (value: T) => boolean;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function isValidEsploraAddressResponse(value: unknown): value is EsploraAddressResponse {
+  if (!isPlainObject(value)) return false;
+  const chain = value.chain_stats;
+  const mempool = value.mempool_stats;
+  return (
+    isPlainObject(chain) &&
+    typeof chain.funded_txo_sum === 'number' &&
+    typeof chain.spent_txo_sum === 'number' &&
+    isPlainObject(mempool) &&
+    typeof mempool.funded_txo_sum === 'number' &&
+    typeof mempool.spent_txo_sum === 'number'
+  );
+}
+
+function isValidEsploraTxStatus(
+  value: unknown
+): value is { confirmed: boolean; block_height?: number } {
+  return isPlainObject(value) && typeof value.confirmed === 'boolean';
 }
 
 export class BitcoinAdapter implements BlockchainAdapter {
@@ -99,20 +134,66 @@ export class BitcoinAdapter implements BlockchainAdapter {
     }
   }
 
-  private async fetchWithFallback<T>(path: string, init?: RequestInit): Promise<T> {
+  private parseValidatedResponse<T>(
+    rawBody: string,
+    contentType: string,
+    responseType: 'json' | 'text',
+    validate?: (value: T) => boolean
+  ): T {
+    const trimmed = rawBody.trim();
+    const ct = contentType.toLowerCase();
+    if (!trimmed || trimmed.startsWith('<') || ct.includes('html') || ct.includes('xml')) {
+      throw new Error('INVALID_RESPONSE: Esplora endpoint returned HTML or empty response');
+    }
+
+    if (responseType === 'text') {
+      const value = trimmed as unknown as T;
+      if (validate && !validate(value)) {
+        throw new Error('INVALID_RESPONSE: Esplora endpoint returned unexpected text format');
+      }
+      return value;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error('INVALID_JSON: Esplora endpoint returned malformed JSON');
+    }
+
+    if (validate && !validate(parsed as T)) {
+      throw new Error('INVALID_RESPONSE: Esplora endpoint returned unexpected JSON shape');
+    }
+    return parsed as T;
+  }
+
+  private async fetchWithFallback<T>(
+    path: string,
+    options?: RequestInit | FallbackFetchOptions<T>
+  ): Promise<T> {
     if (this.endpoints.length === 0) {
       throw new Error('Bitcoin Esplora API endpoint not configured');
     }
-    let lastError: unknown;
-    for (const base of this.endpoints) {
+    const opts: FallbackFetchOptions<T> =
+      options && ('responseType' in options || 'validate' in options || 'init' in options)
+        ? (options as FallbackFetchOptions<T>)
+        : { init: options as RequestInit | undefined };
+    const responseType = opts.responseType ?? 'json';
+
+    const failures: ProviderFailureRecord[] = [];
+    for (let idx = 0; idx < this.endpoints.length; idx++) {
+      const base = this.endpoints[idx]!;
+      let endpointLastErr: unknown;
+      let succeeded = false;
       for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
         try {
+          await this.verifyGenesisOnEndpoint(base, false);
           const res = await fetch(`${base}${path}`, {
-            ...init,
+            ...opts.init,
             signal: AbortSignal.timeout(this.timeoutMs),
           });
           if (res.status === 429) {
-            lastError = new Error('HTTP 429 Rate limited by Esplora provider');
+            endpointLastErr = new Error('HTTP 429 Rate limited by Esplora provider');
             if (attempt < this.maxRetries) {
               await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
               continue;
@@ -121,22 +202,39 @@ export class BitcoinAdapter implements BlockchainAdapter {
           }
           if (!res.ok) {
             const text = await res.text();
-            throw new Error(`HTTP ${res.status}: ${text}`);
+            const safeBody = sanitizeUpstreamResponseBody(text, 120);
+            throw new Error(safeBody ? `HTTP ${res.status}: ${safeBody}` : `HTTP ${res.status}`);
           }
-          const contentType = res.headers.get('content-type') ?? '';
-          if (contentType.includes('application/json')) {
-            return (await res.json()) as T;
-          }
-          return (await res.text()) as unknown as T;
+          const rawBody = await res.text();
+          succeeded = true;
+          return this.parseValidatedResponse<T>(
+            rawBody,
+            res.headers.get('content-type') ?? '',
+            responseType,
+            opts.validate
+          );
         } catch (err) {
-          lastError = err;
+          endpointLastErr = err;
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('NETWORK_MISMATCH') || msg.includes('INVALID_')) {
+            this.verifiedEndpointAt.delete(base);
+            break;
+          }
           if (attempt < this.maxRetries) {
             await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
           }
         }
       }
+      if (!succeeded && endpointLastErr !== undefined) {
+        failures.push({
+          role: idx === 0 ? 'primary' : 'backup',
+          error: endpointLastErr,
+        });
+      }
     }
-    throw lastError instanceof Error ? lastError : new Error('All Bitcoin endpoints failed');
+    throw new Error(
+      maskUrlsInText(formatProviderFailures(failures, undefined, 'All Bitcoin endpoints failed'))
+    );
   }
 
   private get expectedGenesisHash(): string {
@@ -158,6 +256,12 @@ export class BitcoinAdapter implements BlockchainAdapter {
       throw new Error(`HTTP ${res.status} verifying Bitcoin genesis block`);
     }
     const actualHash = (await res.text()).trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(actualHash)) {
+      this.verifiedEndpointAt.delete(base);
+      throw new Error(
+        `INVALID_GENESIS_RESPONSE: Esplora endpoint returned invalid genesis block response for ${this.networkId}`
+      );
+    }
     if (actualHash !== this.expectedGenesisHash) {
       this.verifiedEndpointAt.delete(base);
       throw new Error(
@@ -173,12 +277,14 @@ export class BitcoinAdapter implements BlockchainAdapter {
         ok: false,
         status: 'NOT_CONFIGURED',
         latencyMs: null,
+        chainIdVerified: false,
         message: 'API Not Configured: Missing Esplora URL',
       };
     }
     const start = Date.now();
-    let lastError: unknown;
-    for (const base of this.endpoints) {
+    const failures: ProviderFailureRecord[] = [];
+    for (let idx = 0; idx < this.endpoints.length; idx++) {
+      const base = this.endpoints[idx]!;
       try {
         await this.verifyGenesisOnEndpoint(base, true);
         const res = await fetch(`${base}/blocks/tip/height`, {
@@ -187,7 +293,12 @@ export class BitcoinAdapter implements BlockchainAdapter {
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
-        const heightText = await res.text();
+        const heightText = this.parseValidatedResponse<string>(
+          await res.text(),
+          res.headers.get('content-type') ?? '',
+          'text',
+          (v) => /^\d+$/.test(v)
+        );
         return {
           ok: true,
           status: 'CONNECTED',
@@ -196,20 +307,23 @@ export class BitcoinAdapter implements BlockchainAdapter {
           chainIdVerified: true,
         };
       } catch (err) {
-        lastError = err;
+        failures.push({
+          role: idx === 0 ? 'primary' : 'backup',
+          error: err,
+        });
       }
     }
-    const msg = sanitizeEsploraError(lastError ?? 'Esplora unreachable');
+    const msg = maskUrlsInText(formatProviderFailures(failures, undefined, 'Esplora unreachable'));
     return {
       ok: false,
       status: msg.includes('429') ? 'RATE_LIMITED' : msg.includes('NETWORK_MISMATCH') ? 'ERROR' : 'DISCONNECTED',
       latencyMs: Date.now() - start,
-      chainIdVerified: !msg.includes('NETWORK_MISMATCH'),
+      chainIdVerified: false,
       message: msg,
     };
   }
 
-  async getBalances(address: string): Promise<NetworkBalanceResult> {
+  async getBalances(address: string, _customTokens?: CustomTokenConfig[]): Promise<NetworkBalanceResult> {
     const net = SUPPORTED_NETWORKS[this.networkId];
     const now = new Date().toISOString();
 
@@ -240,7 +354,10 @@ export class BitcoinAdapter implements BlockchainAdapter {
     }
 
     try {
-      const info = await this.fetchWithFallback<EsploraAddressResponse>(`/address/${address}`);
+      const info = await this.fetchWithFallback<EsploraAddressResponse>(`/address/${address}`, {
+        responseType: 'json',
+        validate: isValidEsploraAddressResponse,
+      });
       const confirmedSats = info.chain_stats.funded_txo_sum - info.chain_stats.spent_txo_sum;
       const unconfirmedSats = info.mempool_stats.funded_txo_sum - info.mempool_stats.spent_txo_sum;
       const totalSats = Math.max(0, confirmedSats + unconfirmedSats);
@@ -265,7 +382,7 @@ export class BitcoinAdapter implements BlockchainAdapter {
         tokens: [],
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to fetch BTC balance';
+      const msg = sanitizeEsploraError(err, 'Failed to fetch BTC balance');
       return {
         networkId: this.networkId,
         address,
@@ -283,7 +400,10 @@ export class BitcoinAdapter implements BlockchainAdapter {
     if (!this.isValidAddress(address)) {
       throw new Error('Invalid Bitcoin address');
     }
-    const utxos = await this.fetchWithFallback<EsploraUtxo[]>(`/address/${address}/utxo`);
+    const utxos = await this.fetchWithFallback<EsploraUtxo[]>(`/address/${address}/utxo`, {
+      responseType: 'json',
+      validate: Array.isArray,
+    });
     const scriptPubKey = bitcoin.address.toOutputScript(address, this.btcNetwork);
     const scriptPubKeyHex = Buffer.from(scriptPubKey).toString('hex');
 
@@ -308,7 +428,10 @@ export class BitcoinAdapter implements BlockchainAdapter {
     }
 
     try {
-      const estimates = await this.fetchWithFallback<Record<string, number>>('/fee-estimates');
+      const estimates = await this.fetchWithFallback<Record<string, number>>('/fee-estimates', {
+        responseType: 'json',
+        validate: isPlainObject,
+      });
       const typicalVBytes = 141;
       const slowRate = Math.ceil(estimates['6'] ?? estimates['12'] ?? 2);
       const stdRate = Math.ceil(estimates['3'] ?? estimates['6'] ?? 5);
@@ -351,7 +474,7 @@ export class BitcoinAdapter implements BlockchainAdapter {
         provider: this.providerLabel,
         lastUpdated: null,
         data: null,
-        message: err instanceof Error ? err.message : 'Bitcoin fee estimation failed',
+        message: sanitizeEsploraError(err, 'Bitcoin fee estimation failed'),
       };
     }
   }
@@ -411,9 +534,12 @@ export class BitcoinAdapter implements BlockchainAdapter {
 
     try {
       const txid = await this.fetchWithFallback<string>('/tx', {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain' },
-        body: rawTxHex.trim(),
+        responseType: 'text',
+        init: {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: rawTxHex.trim(),
+        },
       });
       return {
         status: 'ok',
@@ -427,7 +553,7 @@ export class BitcoinAdapter implements BlockchainAdapter {
         provider: this.providerLabel,
         lastUpdated: new Date().toISOString(),
         data: null,
-        message: err instanceof Error ? err.message : 'Bitcoin broadcast failed',
+        message: sanitizeEsploraError(err, 'Bitcoin broadcast failed'),
       };
     }
   }
@@ -437,8 +563,14 @@ export class BitcoinAdapter implements BlockchainAdapter {
   ): Promise<ProviderResponse<{ status: TransactionStatus; confirmations: number; blockNumber?: number | null }>> {
     try {
       const [statusObj, tipHeightText] = await Promise.all([
-        this.fetchWithFallback<{ confirmed: boolean; block_height?: number }>(`/tx/${txHash}/status`),
-        this.fetchWithFallback<string>('/blocks/tip/height'),
+        this.fetchWithFallback<{ confirmed: boolean; block_height?: number }>(`/tx/${txHash}/status`, {
+          responseType: 'json',
+          validate: isValidEsploraTxStatus,
+        }),
+        this.fetchWithFallback<string>('/blocks/tip/height', {
+          responseType: 'text',
+          validate: (v) => /^\d+$/.test(v),
+        }),
       ]);
       const tipHeight = Number(tipHeightText);
       const confirmations =
@@ -462,7 +594,7 @@ export class BitcoinAdapter implements BlockchainAdapter {
         provider: this.providerLabel,
         lastUpdated: null,
         data: null,
-        message: err instanceof Error ? err.message : 'Status check failed',
+        message: sanitizeEsploraError(err, 'Status check failed'),
       };
     }
   }
@@ -483,7 +615,10 @@ export class BitcoinAdapter implements BlockchainAdapter {
     }
 
     try {
-      const txs = await this.fetchWithFallback<EsploraTx[]>(`/address/${address}/txs`);
+      const txs = await this.fetchWithFallback<EsploraTx[]>(`/address/${address}/txs`, {
+        responseType: 'json',
+        validate: Array.isArray,
+      });
       const normalized: NormalizedTransaction[] = txs.slice(0, limit).map((tx) => {
         const inputSumFromMe = tx.vin
           .filter((v) => v.prevout?.scriptpubkey_address === address)
@@ -537,7 +672,7 @@ export class BitcoinAdapter implements BlockchainAdapter {
         provider: this.providerLabel,
         lastUpdated: null,
         data: null,
-        message: err instanceof Error ? err.message : 'Bitcoin history unavailable',
+        message: sanitizeEsploraError(err, 'Bitcoin history unavailable'),
       };
     }
   }

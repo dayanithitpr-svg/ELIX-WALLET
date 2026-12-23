@@ -1,21 +1,7 @@
-import React from 'react';
-import {
-  LayoutDashboard,
-  PieChart,
-  TrendingUp,
-  ArrowLeftRight,
-  GitBranch,
-  CreditCard,
-  ArrowUpRight,
-  ArrowDownLeft,
-  History,
-  Globe,
-  Settings,
-  Shield,
-  Lock,
-  Activity,
-} from 'lucide-react';
+import { Suspense, lazy } from 'react';
 import { WalletProvider, useWallet, type ScreenId } from './state/WalletContext';
+import { AppLayout } from './components/layout/Layout';
+import { LoadingState } from './components/ui/States';
 import {
   CreateWalletScreen,
   ImportWalletScreen,
@@ -30,22 +16,46 @@ import {
   HomeDashboardScreen,
   PortfolioScreen,
 } from './screens/HomePortfolioScreens';
-import {
-  BridgeScreen,
-  BuyCryptoScreen,
-  MarketScreen,
-  SellCryptoScreen,
-  SwapScreen,
-  TradingScreen,
-} from './screens/MarketTradeScreens';
-import {
-  NetworkManagementScreen,
-  ReceiveScreen,
-  SecurityCenterScreen,
-  SendScreen,
-  SettingsScreen,
-  TransactionHistoryScreen,
-} from './screens/TransferAdminScreens';
+
+const BridgeScreen = lazy(() =>
+  import('./screens/MarketTradeScreens').then((m) => ({ default: m.BridgeScreen }))
+);
+const BuyCryptoScreen = lazy(() =>
+  import('./screens/MarketTradeScreens').then((m) => ({ default: m.BuyCryptoScreen }))
+);
+const MarketScreen = lazy(() =>
+  import('./screens/MarketTradeScreens').then((m) => ({ default: m.MarketScreen }))
+);
+const SellCryptoScreen = lazy(() =>
+  import('./screens/MarketTradeScreens').then((m) => ({ default: m.SellCryptoScreen }))
+);
+const SwapScreen = lazy(() =>
+  import('./screens/MarketTradeScreens').then((m) => ({ default: m.SwapScreen }))
+);
+const TradingScreen = lazy(() =>
+  import('./screens/MarketTradeScreens').then((m) => ({ default: m.TradingScreen }))
+);
+const NetworkManagementScreen = lazy(() =>
+  import('./screens/TransferAdminScreens').then((m) => ({ default: m.NetworkManagementScreen }))
+);
+const PlatformRevenueScreen = lazy(() =>
+  import('./screens/TransferAdminScreens').then((m) => ({ default: m.PlatformRevenueScreen }))
+);
+const ReceiveScreen = lazy(() =>
+  import('./screens/TransferAdminScreens').then((m) => ({ default: m.ReceiveScreen }))
+);
+const SecurityCenterScreen = lazy(() =>
+  import('./screens/TransferAdminScreens').then((m) => ({ default: m.SecurityCenterScreen }))
+);
+const SendScreen = lazy(() =>
+  import('./screens/TransferAdminScreens').then((m) => ({ default: m.SendScreen }))
+);
+const SettingsScreen = lazy(() =>
+  import('./screens/TransferAdminScreens').then((m) => ({ default: m.SettingsScreen }))
+);
+const TransactionHistoryScreen = lazy(() =>
+  import('./screens/TransferAdminScreens').then((m) => ({ default: m.TransactionHistoryScreen }))
+);
 
 const AUTH_SCREENS = new Set<ScreenId>([
   'splash',
@@ -57,25 +67,8 @@ const AUTH_SCREENS = new Set<ScreenId>([
   'verify-phrase',
 ]);
 
-const NAV_ITEMS: Array<{ id: ScreenId; label: string; icon: React.ReactNode }> = [
-  { id: 'home', label: 'Home Dashboard', icon: <LayoutDashboard size={17} /> },
-  { id: 'portfolio', label: 'Portfolio', icon: <PieChart size={17} /> },
-  { id: 'market', label: 'Market', icon: <TrendingUp size={17} /> },
-  { id: 'trading', label: 'Trading Hub', icon: <Activity size={17} /> },
-  { id: 'swap', label: 'Swap', icon: <ArrowLeftRight size={17} /> },
-  { id: 'bridge', label: 'Bridge', icon: <GitBranch size={17} /> },
-  { id: 'buy', label: 'Buy Crypto', icon: <CreditCard size={17} /> },
-  { id: 'sell', label: 'Sell Crypto', icon: <CreditCard size={17} /> },
-  { id: 'send', label: 'Send', icon: <ArrowUpRight size={17} /> },
-  { id: 'receive', label: 'Receive', icon: <ArrowDownLeft size={17} /> },
-  { id: 'history', label: 'Tx History', icon: <History size={17} /> },
-  { id: 'networks', label: 'Networks', icon: <Globe size={17} /> },
-  { id: 'security', label: 'Security Center', icon: <Shield size={17} /> },
-  { id: 'settings', label: 'Settings', icon: <Settings size={17} /> },
-];
-
 function RouterView() {
-  const { screen, setScreen, isUnlocked, lockWallet, activeAccount } = useWallet();
+  const { screen, isUnlocked } = useWallet();
 
   if (AUTH_SCREENS.has(screen) || !isUnlocked) {
     switch (screen) {
@@ -127,6 +120,8 @@ function RouterView() {
         return <NetworkManagementScreen />;
       case 'security':
         return <SecurityCenterScreen />;
+      case 'revenue':
+        return <PlatformRevenueScreen />;
       case 'settings':
         return <SettingsScreen />;
       default:
@@ -135,59 +130,17 @@ function RouterView() {
   };
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div style={{ padding: '6px 10px 14px', borderBottom: '1px solid var(--border)', marginBottom: 8 }}>
-          <div style={{ fontWeight: 700, fontSize: 18, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Shield size={20} color="var(--accent)" /> ELIX WALLET
+    <AppLayout>
+      <Suspense
+        fallback={
+          <div className="card">
+            <LoadingState title="Loading screen..." rows={3} />
           </div>
-          <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-            ELIX · Multi-Chain Crypto Wallet
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
-            {activeAccount?.label}
-          </div>
-        </div>
-
-        {NAV_ITEMS.map((item) => (
-          <button
-            key={item.id}
-            className={`nav-btn ${screen === item.id ? 'active' : ''}`}
-            onClick={() => setScreen(item.id)}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-          </button>
-        ))}
-
-        <div style={{ marginTop: 'auto', paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-          <button className="nav-btn" onClick={lockWallet}>
-            <Lock size={17} />
-            <span>Lock Vault</span>
-          </button>
-        </div>
-      </aside>
-
-      <main className="main-content">
+        }
+      >
         {renderMainScreen()}
-        <footer
-          style={{
-            marginTop: 32,
-            paddingTop: 14,
-            borderTop: '1px solid var(--border)',
-            fontSize: 12,
-            color: 'var(--text-muted)',
-            display: 'flex',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 8,
-          }}
-        >
-          <span>ELIX WALLET — Multi-Chain Crypto Wallet</span>
-          <span>One Wallet. Multiple Chains. Complete Control.</span>
-        </footer>
-      </main>
-    </div>
+      </Suspense>
+    </AppLayout>
   );
 }
 

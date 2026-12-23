@@ -21,16 +21,21 @@ import {
   sepolia,
 } from 'viem/chains';
 import {
+  formatProviderFailures,
   getExplorerTxUrl,
+  sanitizeErrorMessage,
   SUPPORTED_NETWORKS,
   WELL_KNOWN_TOKENS,
+  type CustomTokenConfig,
   type FeeEstimate,
   type NetworkBalanceResult,
   type NetworkId,
   type NormalizedTransaction,
+  type ProviderFailureRecord,
   type ProviderResponse,
   type RiskWarning,
   type TokenBalance,
+  type TokenMetadataLookupResult,
   type TransactionSimulationResult,
   type TransactionStatus,
 } from '@wallet/shared';
@@ -73,16 +78,7 @@ export function encodeErc20ApproveCalldata(
 }
 
 function sanitizeEvmError(err: unknown, secrets: Array<string | undefined>): string {
-  let msg = err instanceof Error ? err.message : String(err ?? 'Unknown EVM RPC error');
-  msg = msg
-    .replace(/([?&](?:api-key|apikey|api_key|key|token)=)[^&\s"'`]+/gi, '$1[REDACTED]')
-    .replace(/(\/v2\/)[A-Za-z0-9_-]{6,}/g, '$1[REDACTED]');
-  for (const s of secrets) {
-    if (s && s.length >= 6) {
-      msg = msg.split(s).join('[REDACTED]');
-    }
-  }
-  return msg;
+  return sanitizeErrorMessage(err, secrets, 'Unknown EVM RPC error');
 }
 
 const CHAIN_VERIFY_CACHE_TTL_MS = 300_000;
@@ -109,7 +105,7 @@ export class EvmAdapter implements BlockchainAdapter {
     );
 
     const timeout = config.timeoutMs ?? 15_000;
-    const retryCount = config.maxRetries ?? 2;
+    const retryCount = Math.min(config.maxRetries ?? 1, 1);
 
     this.clients = urls.map((url) => ({
       url,
@@ -118,7 +114,7 @@ export class EvmAdapter implements BlockchainAdapter {
         transport: http(url, {
           timeout,
           retryCount,
-          retryDelay: 350,
+          retryDelay: 250,
         }),
       }),
     }));
@@ -154,9 +150,10 @@ export class EvmAdapter implements BlockchainAdapter {
       throw new Error(`RPC URL not configured for ${this.networkId}`);
     }
 
-    let lastErr: unknown;
+    const failures: ProviderFailureRecord[] = [];
     const now = Date.now();
-    for (const entry of this.clients) {
+    for (let idx = 0; idx < this.clients.length; idx++) {
+      const entry = this.clients[idx]!;
       try {
         const verifiedAt = this.verifiedEndpointAt.get(entry.url);
         const cacheValid =
@@ -164,6 +161,12 @@ export class EvmAdapter implements BlockchainAdapter {
 
         if (!cacheValid) {
           const actualChainId = await entry.client.getChainId();
+          if (typeof actualChainId !== 'number' || !Number.isInteger(actualChainId) || actualChainId <= 0) {
+            this.verifiedEndpointAt.delete(entry.url);
+            throw new Error(
+              `INVALID_CHAIN_ID_RESPONSE: RPC endpoint returned invalid chain ID for ${this.networkId}.`
+            );
+          }
           if (actualChainId !== this.expectedChainId) {
             this.verifiedEndpointAt.delete(entry.url);
             throw new Error(
@@ -175,11 +178,16 @@ export class EvmAdapter implements BlockchainAdapter {
         return await fn(entry.client, entry.url);
       } catch (err) {
         this.verifiedEndpointAt.delete(entry.url);
-        lastErr = err;
+        failures.push({
+          role: idx === 0 ? 'primary' : 'backup',
+          error: err,
+        });
       }
     }
 
-    throw new Error(sanitizeEvmError(lastErr ?? 'All EVM RPC providers failed', this.errorSecrets));
+    throw new Error(
+      formatProviderFailures(failures, this.errorSecrets, 'All EVM RPC providers failed')
+    );
   }
 
   async checkHealth(): Promise<AdapterHealthCheck> {
@@ -188,6 +196,7 @@ export class EvmAdapter implements BlockchainAdapter {
         ok: false,
         status: 'NOT_CONFIGURED',
         latencyMs: null,
+        chainIdVerified: false,
         message: 'API Not Configured: Missing RPC URL',
       };
     }
@@ -208,13 +217,112 @@ export class EvmAdapter implements BlockchainAdapter {
         ok: false,
         status: isRateLimitError(err) ? 'RATE_LIMITED' : msg.includes('CHAIN_ID_MISMATCH') ? 'ERROR' : 'DISCONNECTED',
         latencyMs: Date.now() - start,
-        chainIdVerified: !msg.includes('CHAIN_ID_MISMATCH'),
+        chainIdVerified: false,
         message: msg,
       };
     }
   }
 
-  async getBalances(address: string): Promise<NetworkBalanceResult> {
+  async inspectTokenMetadata(
+    contractAddress: string
+  ): Promise<ProviderResponse<TokenMetadataLookupResult>> {
+    const net = SUPPORTED_NETWORKS[this.networkId];
+    if (!isAddress(contractAddress)) {
+      return {
+        status: 'error',
+        provider: this.providerLabel,
+        lastUpdated: null,
+        data: null,
+        message: `Invalid contract address for ${net.name}.`,
+      };
+    }
+
+    const trusted = WELL_KNOWN_TOKENS.find(
+      (t) =>
+        t.networkId === this.networkId &&
+        t.address.toLowerCase() === contractAddress.toLowerCase()
+    );
+    if (trusted) {
+      const now = new Date().toISOString();
+      return {
+        status: 'ok',
+        provider: 'ELIX Verified Token Registry',
+        lastUpdated: now,
+        data: {
+          networkId: this.networkId,
+          contractAddress: trusted.address,
+          symbol: trusted.symbol,
+          name: trusted.name,
+          decimals: trusted.decimals,
+          logoUri: trusted.logoUri,
+          coingeckoId: trusted.coingeckoId,
+          verified: true,
+          source: 'trusted_list',
+        },
+      };
+    }
+
+    if (this.clients.length === 0) {
+      return {
+        status: 'api_not_configured',
+        provider: 'RPC Not Configured',
+        lastUpdated: null,
+        data: null,
+        message: `RPC URL not configured for ${net.name}`,
+      };
+    }
+
+    try {
+      const addr = contractAddress as `0x${string}`;
+      const meta = await this.withVerifiedClient(async (client) => {
+        const [symbolRaw, nameRaw, decimalsRaw] = await Promise.all([
+          client.readContract({ address: addr, abi: erc20Abi, functionName: 'symbol' }),
+          client.readContract({ address: addr, abi: erc20Abi, functionName: 'name' }),
+          client.readContract({ address: addr, abi: erc20Abi, functionName: 'decimals' }),
+        ]);
+
+        const decimals = Number(decimalsRaw);
+        const symbol = String(symbolRaw ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+        const name = String(nameRaw ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+
+        if (!symbol || symbol.length > 24 || !name || name.length > 64) {
+          throw new Error('Token contract returned invalid symbol or name metadata.');
+        }
+        if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+          throw new Error('Token contract returned invalid decimals.');
+        }
+
+        return { symbol, name, decimals };
+      });
+
+      return {
+        status: 'ok',
+        provider: this.providerLabel,
+        lastUpdated: new Date().toISOString(),
+        data: {
+          networkId: this.networkId,
+          contractAddress,
+          symbol: meta.symbol,
+          name: meta.name,
+          decimals: meta.decimals,
+          verified: false,
+          source: 'onchain_rpc',
+          warning:
+            'Unverified custom token loaded from on-chain contract metadata. Verify the contract address carefully.',
+        },
+      };
+    } catch (err) {
+      return {
+        status: isRateLimitError(err) ? 'rate_limited' : 'data_unavailable',
+        provider: this.providerLabel,
+        lastUpdated: null,
+        data: null,
+        message: sanitizeEvmError(err, this.errorSecrets),
+      };
+    }
+  }
+
+  async getBalances(address: string, customTokens: CustomTokenConfig[] = []): Promise<NetworkBalanceResult> {
     const net = SUPPORTED_NETWORKS[this.networkId];
     const now = new Date().toISOString();
 
@@ -250,10 +358,39 @@ export class EvmAdapter implements BlockchainAdapter {
         const nativeBal = await client.getBalance({ address: evmAddr });
 
         const knownTokens = WELL_KNOWN_TOKENS.filter((t) => t.networkId === this.networkId);
+        const seenContracts = new Set(knownTokens.map((t) => t.address.toLowerCase()));
+        const trackedTokens = [
+          ...knownTokens.map((t) => ({
+            address: t.address,
+            symbol: t.symbol,
+            name: t.name,
+            decimals: t.decimals,
+            coingeckoId: t.coingeckoId as string | undefined,
+            logoUri: t.logoUri as string | undefined,
+          })),
+          ...customTokens
+            .filter(
+              (t) =>
+                t.networkId === this.networkId &&
+                isAddress(t.contractAddress) &&
+                !seenContracts.has(t.contractAddress.toLowerCase())
+            )
+            .map((t) => {
+              seenContracts.add(t.contractAddress.toLowerCase());
+              return {
+                address: t.contractAddress,
+                symbol: t.symbol,
+                name: t.name,
+                decimals: t.decimals,
+                coingeckoId: t.coingeckoId,
+                logoUri: t.logoUri,
+              };
+            }),
+        ];
         const tokenMap = new Map<string, TokenBalance>();
 
         const tokenResults = await Promise.allSettled(
-          knownTokens.map(async (token) => {
+          trackedTokens.map(async (token) => {
             const bal = await client.readContract({
               address: token.address as `0x${string}`,
               abi: erc20Abi,
@@ -757,6 +894,136 @@ export class EvmAdapter implements BlockchainAdapter {
     }
   }
 
+  private async getAlchemyAssetTransferHistory(
+    address: string,
+    limit: number
+  ): Promise<ProviderResponse<NormalizedTransaction[]> | null> {
+    if (!this.clients.some((c) => c.url.includes('alchemy.com'))) {
+      return null;
+    }
+    const net = SUPPORTED_NETWORKS[this.networkId];
+    const maxCountHex = `0x${Math.max(1, Math.min(limit, 50)).toString(16)}`;
+    type AlchemyTransfer = {
+      hash?: string;
+      from?: string;
+      to?: string | null;
+      value?: number | null;
+      asset?: string | null;
+      category?: string;
+      rawContract?: { value?: string | null; address?: string | null; decimal?: string | null };
+      metadata?: { blockTimestamp?: string | null };
+      blockNum?: string | null;
+    };
+
+    try {
+      const transfers = await this.withVerifiedClient(async (client, url) => {
+        if (!url.includes('alchemy.com')) {
+          throw new Error('Alchemy transfer indexer unavailable on active endpoint');
+        }
+        const fetchSide = async (directionKey: 'fromAddress' | 'toAddress') => {
+          try {
+            const res = (await client.request({
+              method: 'alchemy_getAssetTransfers' as any,
+              params: [
+                {
+                  fromBlock: '0x0',
+                  toBlock: 'latest',
+                  [directionKey]: address,
+                  category: ['external', 'erc20'],
+                  withMetadata: true,
+                  excludeZeroValue: false,
+                  order: 'desc',
+                  maxCount: maxCountHex,
+                },
+              ] as any,
+            })) as { transfers?: AlchemyTransfer[] };
+            return res?.transfers ?? [];
+          } catch {
+            const res = (await client.request({
+              method: 'alchemy_getAssetTransfers' as any,
+              params: [
+                {
+                  fromBlock: '0x0',
+                  toBlock: 'latest',
+                  [directionKey]: address,
+                  category: ['external'],
+                  withMetadata: true,
+                  order: 'desc',
+                  maxCount: maxCountHex,
+                },
+              ] as any,
+            })) as { transfers?: AlchemyTransfer[] };
+            return res?.transfers ?? [];
+          }
+        };
+
+        const [outgoing, incoming] = await Promise.all([
+          fetchSide('fromAddress'),
+          fetchSide('toAddress'),
+        ]);
+        return [...outgoing, ...incoming];
+      });
+
+      const lowerAddr = address.toLowerCase();
+      const dedup = new Map<string, NormalizedTransaction>();
+      for (const item of transfers) {
+        if (!item.hash) continue;
+        const key = `${item.hash.toLowerCase()}:${item.rawContract?.address?.toLowerCase() ?? 'native'}`;
+        if (dedup.has(key)) continue;
+
+        const isSend = (item.from ?? '').toLowerCase() === lowerAddr;
+        const isErc20 = item.category === 'erc20' && Boolean(item.rawContract?.address);
+        const symbol = item.asset?.trim() || net.nativeSymbol;
+        const decimals = item.rawContract?.decimal ? Number(item.rawContract.decimal) : net.nativeDecimals;
+        const rawHex = item.rawContract?.value;
+        let rawAmount = '0';
+        if (rawHex && /^0x[0-9a-fA-F]+$/.test(rawHex)) {
+          rawAmount = BigInt(rawHex).toString();
+        }
+        const formattedAmount =
+          typeof item.value === 'number' && Number.isFinite(item.value)
+            ? String(item.value)
+            : Number.isInteger(decimals) && decimals >= 0 && decimals <= 36
+              ? formatUnits(BigInt(rawAmount), decimals)
+              : '0';
+
+        dedup.set(key, {
+          hash: item.hash,
+          networkId: this.networkId,
+          family: 'evm',
+          type: isSend ? 'send' : 'receive',
+          status: 'confirmed',
+          from: item.from ?? '',
+          to: item.to ?? '',
+          amount: formattedAmount,
+          rawAmount,
+          symbol,
+          tokenAddress: isErc20 ? item.rawContract?.address ?? null : null,
+          blockNumber: item.blockNum ? Number.parseInt(item.blockNum, 16) : null,
+          timestamp: item.metadata?.blockTimestamp ?? null,
+          explorerUrl: getExplorerTxUrl(this.networkId, item.hash),
+        });
+      }
+
+      const sorted = Array.from(dedup.values())
+        .sort((a, b) => {
+          const ta = a.timestamp ? Date.parse(a.timestamp) : 0;
+          const tb = b.timestamp ? Date.parse(b.timestamp) : 0;
+          return tb - ta;
+        })
+        .slice(0, limit);
+
+      return {
+        status: 'ok',
+        provider: `${this.providerLabel} (Asset Transfers)`,
+        lastUpdated: new Date().toISOString(),
+        data: sorted,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async getTransactionHistory(
     address: string,
     limit = 25
@@ -772,6 +1039,10 @@ export class EvmAdapter implements BlockchainAdapter {
       };
     }
     if (!this.config.explorerApiKey) {
+      const alchemyHistory = await this.getAlchemyAssetTransferHistory(address, limit);
+      if (alchemyHistory) {
+        return alchemyHistory;
+      }
       return {
         status: 'api_not_configured',
         provider: 'Etherscan v2 Indexer',

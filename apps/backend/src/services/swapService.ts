@@ -4,6 +4,7 @@ import {
   WELL_KNOWN_TOKENS,
   type NetworkId,
   type ProviderResponse,
+  type SwapNetworkCapability,
   type SwapQuote,
   type SwapQuoteRequest,
 } from '@wallet/shared';
@@ -16,10 +17,122 @@ const NATIVE_SENTINEL_EVM = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
 const SOL_NATIVE_MINT = 'So11111111111111111111111111111111111111112';
 
 export class SwapService {
+  private readonly quoteCache = new Map<
+    string,
+    { expiresAt: number; response: ProviderResponse<SwapQuote> }
+  >();
+  private readonly inflightQuotes = new Map<string, Promise<ProviderResponse<SwapQuote>>>();
+
   constructor(
     private readonly config: AppConfig,
     private readonly stores?: DataStores
   ) {}
+
+  getSupportedSwapNetworks(): SwapNetworkCapability[] {
+    const hasZeroX = Boolean(this.config.zeroxApiKey);
+    const hasOneInch = Boolean(this.config.oneinchApiKey);
+    const hasJupiter =
+      Boolean(this.config.jupiterApiKey) ||
+      !this.config.jupiterApiUrl.includes('api.jup.ag');
+
+    return Object.values(SUPPORTED_NETWORKS).map((net) => {
+      const mainnetBlocked = !net.isTestnet && !this.config.enableMainnetTransactions;
+      if (!this.config.enableSwap) {
+        return {
+          networkId: net.id,
+          name: net.name,
+          shortName: net.shortName,
+          isTestnet: net.isTestnet,
+          supported: false,
+          providerConfigured: false,
+          mainnetBlocked,
+          providerName: 'Swap Disabled',
+          reason: 'Swaps are disabled in the current configuration.',
+        };
+      }
+
+      if (net.family === 'bitcoin') {
+        return {
+          networkId: net.id,
+          name: net.name,
+          shortName: net.shortName,
+          isTestnet: net.isTestnet,
+          supported: false,
+          providerConfigured: false,
+          mainnetBlocked,
+          providerName: 'Bitcoin UTXO',
+          reason: `${net.name} is a UTXO network and does not support DEX token swaps.`,
+        };
+      }
+
+      if (net.id === 'solana-devnet') {
+        return {
+          networkId: net.id,
+          name: net.name,
+          shortName: net.shortName,
+          isTestnet: true,
+          supported: false,
+          providerConfigured: false,
+          mainnetBlocked: false,
+          providerName: 'Jupiter Swap API v1',
+          reason:
+            'Jupiter Swap API v1 only supports Solana Mainnet pools and does not provide Solana Devnet swap routes.',
+        };
+      }
+
+      if (net.id === 'solana') {
+        return {
+          networkId: net.id,
+          name: net.name,
+          shortName: net.shortName,
+          isTestnet: false,
+          supported: true,
+          providerConfigured: hasJupiter,
+          mainnetBlocked,
+          providerName: 'Jupiter Swap API v1',
+          reason: mainnetBlocked
+            ? 'Mainnet transactions are disabled in safety mode.'
+            : !hasJupiter
+              ? 'Configure JUPITER_API_KEY in .env to fetch Solana swap quotes.'
+              : undefined,
+        };
+      }
+
+      if (net.isTestnet) {
+        return {
+          networkId: net.id,
+          name: net.name,
+          shortName: net.shortName,
+          isTestnet: true,
+          supported: true,
+          providerConfigured: hasZeroX,
+          mainnetBlocked: false,
+          providerName: hasZeroX ? '0x Swap API v2' : hasOneInch ? '1inch v6 (Mainnet only)' : '0x Swap API v2',
+          reason: hasZeroX
+            ? 'Sepolia testnet quotes use 0x Swap API; route availability depends on live testnet pool liquidity.'
+            : hasOneInch
+              ? '1inch v6 does not support Ethereum Sepolia swaps; configure ZEROX_API_KEY in .env.'
+              : 'Configure ZEROX_API_KEY in .env to query live Sepolia testnet swap quotes.',
+        };
+      }
+
+      return {
+        networkId: net.id,
+        name: net.name,
+        shortName: net.shortName,
+        isTestnet: false,
+        supported: true,
+        providerConfigured: hasZeroX || hasOneInch,
+        mainnetBlocked,
+        providerName: hasZeroX ? '0x Swap API v2' : hasOneInch ? '1inch Swap API v6' : '0x / 1inch Swap API',
+        reason: mainnetBlocked
+          ? 'Mainnet transactions are disabled in safety mode.'
+          : !hasZeroX && !hasOneInch
+            ? 'Configure ZEROX_API_KEY or ONEINCH_API_KEY in .env to fetch live EVM swap quotes.'
+            : undefined,
+      };
+    });
+  }
 
   getDiscoverableTokens(networkId: NetworkId) {
     const net = SUPPORTED_NETWORKS[networkId];
@@ -100,31 +213,100 @@ export class SwapService {
         lastUpdated: null,
         data: null,
         message:
-          'Bitcoin Mainnet does not support EVM-style DEX token swaps. Use Fiat Buy/Sell or wrapped BTC on EVM networks.',
+          `${net.name} does not support EVM-style DEX token swaps. Use Fiat Buy/Sell or wrapped BTC on EVM networks.`,
+      };
+    }
+
+    if (req.networkId === 'solana-devnet') {
+      return {
+        status: 'api_not_configured',
+        provider: 'Jupiter Swap API v1',
+        lastUpdated: null,
+        data: null,
+        message:
+          'Jupiter Swap API v1 does not support Solana Devnet swaps (Solana Mainnet liquidity only).',
       };
     }
 
     if (net.family === 'solana') {
-      return this.getJupiterQuote(req);
+      return this.getCachedOrFetchQuote(req, () => this.getJupiterQuote(req));
     }
 
-    const res = this.config.zeroxApiKey
-      ? await this.getZeroXQuote(req, net.chainId!)
-      : this.config.oneinchApiKey
-        ? await this.getOneInchQuote(req, net.chainId!)
-        : ({
-            status: 'api_not_configured',
-            provider: '0x / 1inch Swap API',
-            lastUpdated: null,
-            data: null,
-            message:
-              'API Not Configured: Set ZEROX_API_KEY (https://dashboard.0x.org/) or ONEINCH_API_KEY (https://portal.1inch.dev/) in .env to fetch live EVM swap quotes.',
-          } satisfies ProviderResponse<SwapQuote>);
+    if (net.isTestnet && !this.config.zeroxApiKey) {
+      return {
+        status: 'api_not_configured',
+        provider: '0x Swap API v2',
+        lastUpdated: null,
+        data: null,
+        message: this.config.oneinchApiKey
+          ? '1inch Swap API v6 does not support Ethereum Sepolia swaps. Set ZEROX_API_KEY in .env for testnet quotes.'
+          : 'API Not Configured: Set ZEROX_API_KEY in .env to request live Sepolia testnet swap quotes.',
+      };
+    }
+
+    if (!this.config.zeroxApiKey && !this.config.oneinchApiKey) {
+      return {
+        status: 'api_not_configured',
+        provider: '0x / 1inch Swap API',
+        lastUpdated: null,
+        data: null,
+        message:
+          'API Not Configured: Set ZEROX_API_KEY (https://dashboard.0x.org/) or ONEINCH_API_KEY (https://portal.1inch.dev/) in .env to fetch live EVM swap quotes.',
+      };
+    }
+
+    const res = await this.getCachedOrFetchQuote(req, () =>
+      this.config.zeroxApiKey
+        ? this.getZeroXQuote(req, net.chainId!)
+        : this.getOneInchQuote(req, net.chainId!)
+    );
 
     if (res.status === 'ok' && res.data) {
       this.persistSwapOrder(res.data, req.slippageBps, req.takerAddress);
     }
     return res;
+  }
+
+  private async getCachedOrFetchQuote(
+    req: SwapQuoteRequest,
+    fetcher: () => Promise<ProviderResponse<SwapQuote>>
+  ): Promise<ProviderResponse<SwapQuote>> {
+    const cacheKey = [
+      req.networkId,
+      req.sellToken.toLowerCase(),
+      req.buyToken.toLowerCase(),
+      req.sellAmountBaseUnits,
+      req.takerAddress.toLowerCase(),
+      String(req.slippageBps),
+    ].join(':');
+
+    if (this.config.nodeEnv !== 'test') {
+      const cached = this.quoteCache.get(cacheKey);
+      if (cached && Date.now() < cached.expiresAt) {
+        return cached.response;
+      }
+    }
+
+    const existing = this.inflightQuotes.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = fetcher()
+      .then((res) => {
+        if (this.config.nodeEnv !== 'test' && res.status === 'ok') {
+          this.quoteCache.set(cacheKey, {
+            expiresAt: Date.now() + 8_000,
+            response: res,
+          });
+        }
+        return res;
+      })
+      .finally(() => {
+        this.inflightQuotes.delete(cacheKey);
+      });
+    this.inflightQuotes.set(cacheKey, promise);
+    return promise;
   }
 
   private persistSwapOrder(quote: SwapQuote, slippageBps: number, walletAddress: string) {

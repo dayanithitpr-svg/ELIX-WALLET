@@ -227,8 +227,9 @@ export const SUPPORTED_NETWORKS: Record<NetworkId, NetworkConfig> = {
     addressExplorerPath: '/address/{address}',
     isTestnet: true,
     supportsEip1559: true,
-    supportsSwaps: false,
+    supportsSwaps: true,
     supportsBridge: false,
+    wrappedNativeAddress: '0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14',
     color: '#9CA3AF',
   },
   'bitcoin-testnet': {
@@ -299,14 +300,48 @@ export const EVM_MAINNET_IDS: NetworkId[] = [
   'avalanche',
 ];
 
-export function getExplorerTxUrl(networkId: NetworkId, hash: string): string {
+export function isValidTxHashForNetwork(networkId: NetworkId, hash: string): boolean {
   const net = SUPPORTED_NETWORKS[networkId];
-  return `${net.explorerUrl}${net.txExplorerPath.replace('{hash}', encodeURIComponent(hash))}`;
+  const trimmed = hash.trim();
+  if (!net || !trimmed) return false;
+  if (net.family === 'evm') return /^0x[a-fA-F0-9]{64}$/.test(trimmed);
+  if (net.family === 'bitcoin') return /^[a-fA-F0-9]{64}$/.test(trimmed);
+  return /^[1-9A-HJ-NP-Za-km-z]{43,88}$/.test(trimmed);
+}
+
+export function getTrustedExplorerTxUrl(networkId: NetworkId, hash: string): string | null {
+  const net = SUPPORTED_NETWORKS[networkId];
+  const trimmed = hash.trim();
+  if (!net || !isValidTxHashForNetwork(networkId, trimmed)) {
+    return null;
+  }
+  try {
+    const base = new URL(net.explorerUrl);
+    if (base.protocol !== 'https:') return null;
+    const candidate = new URL(`${net.explorerUrl}${net.txExplorerPath.replace('{hash}', encodeURIComponent(trimmed))}`);
+    if (candidate.origin !== base.origin || candidate.protocol !== 'https:') {
+      return null;
+    }
+    return candidate.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function getExplorerTxUrl(networkId: NetworkId, hash: string): string {
+  const trusted = getTrustedExplorerTxUrl(networkId, hash);
+  if (trusted) return trusted;
+  const net = SUPPORTED_NETWORKS[networkId];
+  if (!net) return '';
+  const trimmed = hash.trim();
+  if (!trimmed) return net.explorerUrl;
+  return `${net.explorerUrl}${net.txExplorerPath.replace('{hash}', encodeURIComponent(trimmed))}`;
 }
 
 export function getExplorerAddressUrl(networkId: NetworkId, address: string): string {
   const net = SUPPORTED_NETWORKS[networkId];
-  return `${net.explorerUrl}${net.addressExplorerPath.replace('{address}', encodeURIComponent(address))}`;
+  if (!net) return '';
+  return `${net.explorerUrl}${net.addressExplorerPath.replace('{address}', encodeURIComponent(address.trim()))}`;
 }
 
 export interface DefaultTokenDef {
@@ -431,4 +466,192 @@ export const WELL_KNOWN_TOKENS: DefaultTokenDef[] = [
     decimals: 6,
     coingeckoId: 'tether',
   },
+  // Ethereum Sepolia canonical test tokens
+  {
+    networkId: 'sepolia',
+    address: '0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14',
+    symbol: 'WETH',
+    name: 'Wrapped Ether (Sepolia)',
+    decimals: 18,
+    coingeckoId: 'ethereum',
+  },
+  {
+    networkId: 'sepolia',
+    address: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
+    symbol: 'USDC',
+    name: 'USD Coin (Sepolia)',
+    decimals: 6,
+    coingeckoId: 'usd-coin',
+  },
 ];
+
+export type NetworkEnvironment = 'mainnet' | 'testnet';
+export type NetworkEnvironmentBadgeLabel = 'Mainnet' | 'Testnet' | 'Devnet';
+
+/**
+ * Returns the UI environment badge label for a supported network.
+ */
+export function getNetworkEnvironmentLabel(networkId: NetworkId): NetworkEnvironmentBadgeLabel {
+  if (networkId === 'solana-devnet') return 'Devnet';
+  return SUPPORTED_NETWORKS[networkId]?.isTestnet ? 'Testnet' : 'Mainnet';
+}
+
+/**
+ * Returns configured network IDs strictly belonging to either Mainnet or Testnet/Devnet.
+ */
+export function getNetworksForEnvironment(environment: NetworkEnvironment): NetworkId[] {
+  return environment === 'testnet' ? [...TESTNET_NETWORK_IDS] : [...MAINNET_NETWORK_IDS];
+}
+
+/**
+ * Returns an accurate human-readable expected address format hint for the selected network.
+ */
+export function getExpectedAddressFormatHint(networkId: NetworkId): string {
+  const net = SUPPORTED_NETWORKS[networkId];
+  if (!net) return 'Enter recipient address';
+  if (net.family === 'evm') {
+    return net.isTestnet && net.chainId !== null
+      ? `0x... (${net.shortName} EVM address, Chain ID ${net.chainId})`
+      : `0x... (${net.shortName} EVM address)`;
+  }
+  if (net.family === 'bitcoin') {
+    return net.isTestnet
+      ? 'tb1... / m... / n... / 2... (Bitcoin Testnet)'
+      : 'bc1... / 1... / 3... (Bitcoin Mainnet)';
+  }
+  return net.isTestnet ? 'Base58 address (Solana Devnet)' : 'Base58 address (Solana Mainnet)';
+}
+
+/**
+ * Validates address format against the specific chain family and Mainnet/Testnet network.
+ */
+export function isValidRecipientAddressForNetwork(
+  networkId: NetworkId,
+  address: string
+): { valid: boolean; reason?: string } {
+  const net = SUPPORTED_NETWORKS[networkId];
+  const trimmed = address.trim();
+  if (!net || !trimmed) {
+    return { valid: false, reason: 'Recipient address is required.' };
+  }
+
+  if (net.family === 'evm') {
+    if (!/^0x[a-fA-F0-9]{40}$/.test(trimmed)) {
+      return {
+        valid: false,
+        reason: `Invalid ${net.name} address. Expected 0x... (42-character EVM hex address).`,
+      };
+    }
+    return { valid: true };
+  }
+
+  if (net.family === 'bitcoin') {
+    const isMainnetFormat = /^(bc1[ac-hj-np-z02-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/i.test(trimmed);
+    const isTestnetFormat = /^(tb1[ac-hj-np-z02-9]{25,87}|[mn2][a-km-zA-HJ-NP-Z1-9]{25,34})$/i.test(trimmed);
+    if (net.isTestnet) {
+      if (!isTestnetFormat) {
+        return {
+          valid: false,
+          reason: isMainnetFormat
+            ? 'Bitcoin Mainnet address cannot be used on Bitcoin Testnet. Expected tb1..., m..., n..., or 2....'
+            : 'Invalid Bitcoin Testnet address. Expected tb1..., m..., n..., or 2....',
+        };
+      }
+      return { valid: true };
+    }
+    if (!isMainnetFormat) {
+      return {
+        valid: false,
+        reason: isTestnetFormat
+          ? 'Bitcoin Testnet address cannot be used on Bitcoin Mainnet. Expected bc1..., 1..., or 3....'
+          : 'Invalid Bitcoin Mainnet address. Expected bc1..., 1..., or 3....',
+      };
+    }
+    return { valid: true };
+  }
+
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
+    return {
+      valid: false,
+      reason: `Invalid ${net.name} address. Expected a Solana Base58 address.`,
+    };
+  }
+  return { valid: true };
+}
+
+export interface NetworkAssetRegistryResult {
+  native: {
+    symbol: string;
+    name: string;
+    decimals: number;
+    label: 'Native';
+  };
+  tokens: Array<{
+    address: string;
+    symbol: string;
+    name: string;
+    decimals: number;
+    coingeckoId?: string;
+    logoUri?: string;
+    label: 'Token';
+  }>;
+}
+
+/**
+ * Returns the native coin and configured/custom tokens belonging strictly to the specified network.
+ */
+export function getConfiguredAssetsForNetwork(
+  networkId: NetworkId,
+  customTokens: Array<{
+    networkId: NetworkId;
+    contractAddress: string;
+    symbol: string;
+    name: string;
+    decimals: number;
+    coingeckoId?: string;
+    logoUri?: string;
+  }> = []
+): NetworkAssetRegistryResult {
+  const net = SUPPORTED_NETWORKS[networkId];
+  const byAddr = new Map<string, NetworkAssetRegistryResult['tokens'][number]>();
+
+  for (const wk of WELL_KNOWN_TOKENS) {
+    if (wk.networkId !== networkId) continue;
+    const key = net.family === 'evm' ? wk.address.toLowerCase() : wk.address;
+    byAddr.set(key, {
+      address: wk.address,
+      symbol: wk.symbol,
+      name: wk.name,
+      decimals: wk.decimals,
+      coingeckoId: wk.coingeckoId,
+      logoUri: wk.logoUri,
+      label: 'Token',
+    });
+  }
+
+  for (const ct of customTokens) {
+    if (ct.networkId !== networkId) continue;
+    const key = net.family === 'evm' ? ct.contractAddress.toLowerCase() : ct.contractAddress;
+    if (!byAddr.has(key)) {
+      byAddr.set(key, {
+        address: ct.contractAddress,
+        symbol: ct.symbol,
+        name: ct.name,
+        decimals: ct.decimals,
+        coingeckoId: ct.coingeckoId,
+        logoUri: ct.logoUri,
+        label: 'Token',
+      });
+    }
+  }
+
+  return {
+    native: {
+      symbol: net.nativeSymbol,
+      name: net.nativeName,
+      decimals: net.nativeDecimals,
+      label: 'Native',
+    },
+    tokens: Array.from(byAddr.values()),
+  };
+}

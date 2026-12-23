@@ -114,11 +114,16 @@ describe('blockchain adapters isolation & validation', () => {
     expect(ethHealth.status).toBe('CONNECTED');
     expect(ethHealth.blockHeight).toBe(16);
 
-    // 2. Bitcoin Esplora primary fails, backup succeeds for UTXOs & balances
+    // 2. Bitcoin Esplora primary fails, backup succeeds for UTXOs & balances (with genesis verification)
     globalThis.fetch = vi.fn(async (input) => {
       const url = String(input);
       if (url.includes('esplora-primary')) {
         return new Response('Down', { status: 503 });
+      }
+      if (url.endsWith('/block-height/0')) {
+        return new Response('000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f', {
+          status: 200,
+        });
       }
       if (url.endsWith('/utxo')) {
         return new Response(
@@ -482,5 +487,548 @@ describe('blockchain adapters isolation & validation', () => {
     expect(btcMismatch.status).toBe('ERROR');
     expect(btcMismatch.chainIdVerified).toBe(false);
     expect(btcMismatch.message).toContain('NETWORK_MISMATCH');
+  });
+
+  it('never reports chainIdVerified: true during total outage on EVM, Solana, or Bitcoin', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('Network connection refused');
+    }) as typeof fetch;
+
+    const evmDown = new EvmAdapter('ethereum', {
+      primaryUrl: 'https://primary-down.example.com',
+      backupUrl: 'https://backup-down.example.com',
+      expectedChainId: 1,
+      maxRetries: 0,
+    });
+    const evmHealth = await evmDown.checkHealth();
+    expect(evmHealth.ok).toBe(false);
+    expect(evmHealth.status).toBe('DISCONNECTED');
+    expect(evmHealth.chainIdVerified).toBe(false);
+
+    const solDown = new SolanaAdapter('solana', {
+      primaryUrl: 'https://sol-primary-down.example.com',
+      backupUrl: 'https://sol-backup-down.example.com',
+      timeoutMs: 100,
+    });
+    const solHealth = await solDown.checkHealth();
+    expect(solHealth.ok).toBe(false);
+    expect(solHealth.status).toBe('DISCONNECTED');
+    expect(solHealth.chainIdVerified).toBe(false);
+
+    const btcDown = new BitcoinAdapter('bitcoin', {
+      primaryUrl: 'https://btc-primary-down.example.com/api',
+      backupUrl: 'https://btc-backup-down.example.com/api',
+      maxRetries: 0,
+    });
+    const btcHealth = await btcDown.checkHealth();
+    expect(btcHealth.ok).toBe(false);
+    expect(btcHealth.status).toBe('DISCONNECTED');
+    expect(btcHealth.chainIdVerified).toBe(false);
+  });
+
+  it('verifies Bitcoin genesis identity on both primary and backup data requests and rejects mismatches', async () => {
+    const mainnetGenesis = '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f';
+    const testnetGenesis = '000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943';
+    const btcAddr = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu';
+
+    // 1. Primary returns wrong genesis (testnet), no backup -> rejected for data calls
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/block-height/0')) {
+        return new Response(testnetGenesis, { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          address: btcAddr,
+          chain_stats: { funded_txo_sum: 999999, spent_txo_sum: 0, tx_count: 1 },
+          mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const btcPrimaryOnly = new BitcoinAdapter('bitcoin', {
+      primaryUrl: 'https://wrong-net-primary.example.com/api',
+      maxRetries: 0,
+    });
+    const badPrimaryBal = await btcPrimaryOnly.getBalances(btcAddr);
+    expect(badPrimaryBal.status).toBe('data_unavailable');
+    expect(badPrimaryBal.nativeBalance).toBeNull();
+    expect(badPrimaryBal.error).toContain('NETWORK_MISMATCH');
+
+    // 2. Primary is down (503), backup returns wrong genesis -> backup rejected across balances, fees, status & history
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('primary-down')) {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      if (url.endsWith('/block-height/0')) {
+        return new Response(testnetGenesis, { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          address: btcAddr,
+          chain_stats: { funded_txo_sum: 123456, spent_txo_sum: 0, tx_count: 1 },
+          mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const btcBadBackup = new BitcoinAdapter('bitcoin', {
+      primaryUrl: 'https://primary-down.example.com/api',
+      backupUrl: 'https://wrong-net-backup.example.com/api',
+      maxRetries: 0,
+    });
+    const badBackupBal = await btcBadBackup.getBalances(btcAddr);
+    expect(badBackupBal.status).toBe('data_unavailable');
+    expect(badBackupBal.nativeBalance).toBeNull();
+    expect(badBackupBal.error).toContain('NETWORK_MISMATCH');
+
+    const badBackupFees = await btcBadBackup.estimateFees();
+    expect(badBackupFees.status).toBe('data_unavailable');
+    expect(badBackupFees.data).toBeNull();
+    expect(badBackupFees.message).toContain('NETWORK_MISMATCH');
+
+    const badBackupStatus = await btcBadBackup.getTransactionStatus('a'.repeat(64));
+    expect(badBackupStatus.status).toBe('data_unavailable');
+    expect(badBackupStatus.message).toContain('NETWORK_MISMATCH');
+
+    const badBackupHistory = await btcBadBackup.getTransactionHistory(btcAddr);
+    expect(badBackupHistory.status).toBe('data_unavailable');
+    expect(badBackupHistory.message).toContain('NETWORK_MISMATCH');
+
+    // 3. Primary returns wrong genesis, valid backup succeeds with verified genesis
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('wrong-primary')) {
+        if (url.endsWith('/block-height/0')) return new Response(testnetGenesis, { status: 200 });
+        return new Response('{}', { status: 200 });
+      }
+      if (url.endsWith('/block-height/0')) return new Response(mainnetGenesis, { status: 200 });
+      return new Response(
+        JSON.stringify({
+          address: btcAddr,
+          chain_stats: { funded_txo_sum: 250000, spent_txo_sum: 0, tx_count: 1 },
+          mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const btcFailoverValid = new BitcoinAdapter('bitcoin', {
+      primaryUrl: 'https://wrong-primary.example.com/api',
+      backupUrl: 'https://valid-backup.example.com/api',
+      maxRetries: 0,
+    });
+    const okBackupBal = await btcFailoverValid.getBalances(btcAddr);
+    expect(okBackupBal.status).toBe('ok');
+    expect(okBackupBal.nativeBalance?.formattedBalance).toBe('0.0025');
+  });
+
+  it('rejects HTTP 200 HTML and malformed JSON on Bitcoin primary and safely fails over to valid backup', async () => {
+    const mainnetGenesis = '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f';
+    const btcAddr = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu';
+
+    // 1. Primary returns HTTP 200 with HTML on data & tip endpoints; backup returns valid data
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('html-primary')) {
+        if (url.endsWith('/block-height/0')) return new Response(mainnetGenesis, { status: 200 });
+        return new Response('<html><body>Cloudflare Challenge</body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      if (url.endsWith('/block-height/0')) return new Response(mainnetGenesis, { status: 200 });
+      if (url.endsWith('/blocks/tip/height')) return new Response('880123', { status: 200 });
+      if (url.endsWith('/fee-estimates')) {
+        return new Response(JSON.stringify({ '1': 12, '3': 8, '6': 4 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          address: btcAddr,
+          chain_stats: { funded_txo_sum: 500000, spent_txo_sum: 0, tx_count: 1 },
+          mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const btcHtmlFailover = new BitcoinAdapter('bitcoin', {
+      primaryUrl: 'https://html-primary.example.com/api',
+      backupUrl: 'https://clean-backup.example.com/api',
+      maxRetries: 0,
+    });
+
+    const balAfterHtml = await btcHtmlFailover.getBalances(btcAddr);
+    expect(balAfterHtml.status).toBe('ok');
+    expect(balAfterHtml.nativeBalance?.formattedBalance).toBe('0.005');
+
+    const feesAfterHtml = await btcHtmlFailover.estimateFees();
+    expect(feesAfterHtml.status).toBe('ok');
+    expect(feesAfterHtml.data?.standard.raw.satPerVByte).toBe(8);
+
+    const healthAfterHtml = await btcHtmlFailover.checkHealth();
+    expect(healthAfterHtml.ok).toBe(true);
+    expect(healthAfterHtml.chainIdVerified).toBe(true);
+    expect(healthAfterHtml.blockHeight).toBe(880123);
+
+    // 2. Primary returns malformed JSON; backup returns valid JSON
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('badjson-primary')) {
+        if (url.endsWith('/block-height/0')) return new Response(mainnetGenesis, { status: 200 });
+        return new Response('{"chain_stats": invalid_json', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/block-height/0')) return new Response(mainnetGenesis, { status: 200 });
+      if (url.endsWith('/txs')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          address: btcAddr,
+          chain_stats: { funded_txo_sum: 750000, spent_txo_sum: 0, tx_count: 1 },
+          mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const btcBadJsonFailover = new BitcoinAdapter('bitcoin', {
+      primaryUrl: 'https://badjson-primary.example.com/api',
+      backupUrl: 'https://valid-backup.example.com/api',
+      maxRetries: 0,
+    });
+    const balAfterBadJson = await btcBadJsonFailover.getBalances(btcAddr);
+    expect(balAfterBadJson.status).toBe('ok');
+    expect(balAfterBadJson.nativeBalance?.formattedBalance).toBe('0.0075');
+
+    const histAfterBadJson = await btcBadJsonFailover.getTransactionHistory(btcAddr);
+    expect(histAfterBadJson.status).toBe('ok');
+    expect(histAfterBadJson.data).toEqual([]);
+
+    // 3. Valid primary works directly without hitting backup
+    const calledUrls: string[] = [];
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.endsWith('/block-height/0')) return new Response(mainnetGenesis, { status: 200 });
+      return new Response(
+        JSON.stringify({
+          address: btcAddr,
+          chain_stats: { funded_txo_sum: 100000, spent_txo_sum: 0, tx_count: 1 },
+          mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const btcValidPrimary = new BitcoinAdapter('bitcoin', {
+      primaryUrl: 'https://valid-primary.example.com/api',
+      backupUrl: 'https://unused-backup.example.com/api',
+      maxRetries: 0,
+    });
+    const primaryBal = await btcValidPrimary.getBalances(btcAddr);
+    expect(primaryBal.status).toBe('ok');
+    expect(primaryBal.nativeBalance?.formattedBalance).toBe('0.001');
+    expect(calledUrls.some((u) => u.includes('unused-backup'))).toBe(false);
+  });
+
+  it('redacts Alchemy /v2/, Infura /v3/, QuickNode tokens, and userinfo while preserving tx hashes and addresses', async () => {
+    const sampleTxHash = '0x' + 'ab'.repeat(32);
+    const sampleAddr = '0x9858EfFD232B4033E47d90003D41EC34EcaEda94';
+
+    // 1. EVM preserves primary + backup failure context and scrubs Infura /v3/ & QuickNode tokens, keeping tx hashes intact
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('infura.io')) {
+        throw new Error(
+          `Primary RPC failed at https://mainnet.infura.io/v3/infuraProjectSecret99 for tx ${sampleTxHash} from ${sampleAddr}`
+        );
+      }
+      throw new Error(
+        `Backup RPC failed at https://falling-owl.quiknode.pro/quicknodeSecretToken4455/ for ${sampleAddr}`
+      );
+    }) as typeof fetch;
+
+    const evmDualFail = new EvmAdapter('ethereum', {
+      primaryUrl: 'https://mainnet.infura.io/v3/infuraProjectSecret99',
+      backupUrl: 'https://falling-owl.quiknode.pro/quicknodeSecretToken4455/',
+      expectedChainId: 1,
+      maxRetries: 0,
+    });
+    const evmFailHealth = await evmDualFail.checkHealth();
+    expect(evmFailHealth.ok).toBe(false);
+    expect(evmFailHealth.chainIdVerified).toBe(false);
+    expect(evmFailHealth.message).toContain('[primary]');
+    expect(evmFailHealth.message).toContain('[backup]');
+    expect(evmFailHealth.message).toContain('/v3/[REDACTED]');
+    expect(evmFailHealth.message).toContain('quiknode.pro/[REDACTED]');
+    expect(evmFailHealth.message).toContain(sampleTxHash);
+    expect(evmFailHealth.message).toContain(sampleAddr);
+    expect(evmFailHealth.message).not.toContain('infuraProjectSecret99');
+    expect(evmFailHealth.message).not.toContain('quicknodeSecretToken4455');
+
+    // 2. Solana preserves primary + backup failure context and scrubs userinfo & query keys
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('helius-rpc.com')) {
+        throw new Error('Primary Helius failed: https://devnet.helius-rpc.com/?api-key=heliusSecretABC');
+      }
+      throw new Error('Backup failed: https://soluser:solpass99@sol-node.example.com/rpc');
+    }) as typeof fetch;
+
+    const solDualFail = new SolanaAdapter('solana', {
+      primaryUrl: 'https://devnet.helius-rpc.com/?api-key=heliusSecretABC',
+      backupUrl: 'https://soluser:solpass99@sol-node.example.com/rpc',
+      heliusApiKey: 'heliusSecretABC',
+      timeoutMs: 100,
+    });
+    const solFailHealth = await solDualFail.checkHealth();
+    expect(solFailHealth.ok).toBe(false);
+    expect(solFailHealth.chainIdVerified).toBe(false);
+    expect(solFailHealth.message).toContain('[primary]');
+    expect(solFailHealth.message).toContain('[backup]');
+    expect(solFailHealth.message).not.toContain('heliusSecretABC');
+    expect(solFailHealth.message).not.toContain('solpass99');
+    expect(solFailHealth.message).toContain('https://[REDACTED]@sol-node.example.com');
+
+    // 3. Bitcoin sanitizes errors and masks full provider URLs across balances, fees, broadcast, status, and history
+    const btcAddr = 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu';
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('btc-primary')) {
+        throw new Error(
+          'Primary failed at https://btcuser:btcsecret1@btc-primary.example.com/secret-path/v1?api-key=btcPrimaryKey'
+        );
+      }
+      throw new Error(
+        'Backup failed at https://btc-backup.example.com/private/endpoint?token=btcBackupTok'
+      );
+    }) as typeof fetch;
+
+    const btcDualFail = new BitcoinAdapter('bitcoin', {
+      primaryUrl: 'https://btcuser:btcsecret1@btc-primary.example.com/secret-path/v1?api-key=btcPrimaryKey',
+      backupUrl: 'https://btc-backup.example.com/private/endpoint?token=btcBackupTok',
+      maxRetries: 0,
+    });
+
+    const checks = [
+      (await btcDualFail.getBalances(btcAddr)).error,
+      (await btcDualFail.estimateFees()).message,
+      (await btcDualFail.broadcastTransaction('0200000000')).message,
+      (await btcDualFail.getTransactionStatus('a'.repeat(64))).message,
+      (await btcDualFail.getTransactionHistory(btcAddr)).message,
+      (await btcDualFail.checkHealth()).message,
+    ];
+
+    for (const msg of checks) {
+      expect(msg).toBeTruthy();
+      expect(msg).toContain('[primary]');
+      expect(msg).toContain('[backup]');
+      expect(msg).toContain('btc-primary.example.com/[REDACTED]');
+      expect(msg).toContain('btc-backup.example.com/[REDACTED]');
+      expect(msg).not.toContain('btcsecret1');
+      expect(msg).not.toContain('btcPrimaryKey');
+      expect(msg).not.toContain('btcBackupTok');
+      expect(msg).not.toContain('/secret-path/v1');
+      expect(msg).not.toContain('/private/endpoint');
+    }
+  });
+
+  it('uses Alchemy alchemy_getAssetTransfers fallback for EVM history and validates custom ERC-20 & SPL token metadata', async () => {
+    const walletAddr = '0x9858EfFD232B4033E47d90003D41EC34EcaEda94';
+    const customTokenAddr = '0x1111111111111111111111111111111111111111';
+    const txHash = '0x' + 'ef'.repeat(32);
+
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (url.includes('alchemy.com')) {
+        if (body.method === 'eth_chainId') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0xaa36a7' }), {
+            status: 200,
+          });
+        }
+        if (body.method === 'alchemy_getAssetTransfers') {
+          const isOutgoing = Boolean(body.params?.[0]?.fromAddress);
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                transfers: isOutgoing
+                  ? [
+                      {
+                        hash: txHash,
+                        from: walletAddr,
+                        to: '0x2222222222222222222222222222222222222222',
+                        value: 0.25,
+                        asset: 'ETH',
+                        category: 'external',
+                        rawContract: { value: '0x3782dace9d90000', decimal: '18' },
+                        metadata: { blockTimestamp: '2026-12-20T10:00:00Z' },
+                        blockNum: '0x10',
+                      },
+                    ]
+                  : [],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (body.method === 'eth_getBalance') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0xde0b6b3a7640000' }), {
+            status: 200,
+          });
+        }
+        if (body.method === 'alchemy_getTokenBalances') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tokenBalances: [] } }), {
+            status: 200,
+          });
+        }
+        if (body.method === 'eth_call') {
+          const to = String(body.params?.[0]?.to ?? '').toLowerCase();
+          const data = String(body.params?.[0]?.data ?? '').toLowerCase();
+          // symbol() selector 0x95d89b41, name() 0x06fdde03, decimals() 0x313ce567, balanceOf 0x70a08231
+          if (to === customTokenAddr.toLowerCase()) {
+            if (data.startsWith('0x313ce567')) {
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: body.id,
+                  result: '0x' + (6).toString(16).padStart(64, '0'),
+                }),
+                { status: 200 }
+              );
+            }
+            if (data.startsWith('0x95d89b41') || data.startsWith('0x06fdde03')) {
+              const label = data.startsWith('0x95d89b41') ? 'MYT' : 'My Token';
+              const hexBytes = Buffer.from(label, 'utf8').toString('hex');
+              const encoded =
+                '0x' +
+                (32).toString(16).padStart(64, '0') +
+                label.length.toString(16).padStart(64, '0') +
+                hexBytes.padEnd(64, '0');
+              return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: encoded }), {
+                status: 200,
+              });
+            }
+            if (data.startsWith('0x70a08231')) {
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: body.id,
+                  result: '0x' + (15_000_000).toString(16).padStart(64, '0'),
+                }),
+                { status: 200 }
+              );
+            }
+          }
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: '0x' + (0).toString(16).padStart(64, '0'),
+            }),
+            { status: 200 }
+          );
+        }
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const sepoliaAdapter = new EvmAdapter('sepolia', {
+      primaryUrl: 'https://eth-sepolia.g.alchemy.com/v2/testAlchemyKey99',
+      expectedChainId: 11155111,
+      alchemyApiKey: 'testAlchemyKey99',
+      maxRetries: 0,
+    });
+
+    const hist = await sepoliaAdapter.getTransactionHistory(walletAddr, 10);
+    expect(hist.status).toBe('ok');
+    expect(hist.data).toHaveLength(1);
+    expect(hist.data?.[0]?.hash).toBe(txHash);
+    expect(hist.data?.[0]?.type).toBe('send');
+    expect(hist.data?.[0]?.networkId).toBe('sepolia');
+
+    const badMeta = await sepoliaAdapter.inspectTokenMetadata('not-an-address');
+    expect(badMeta.status).toBe('error');
+
+    const tokenMeta = await sepoliaAdapter.inspectTokenMetadata(customTokenAddr);
+    expect(tokenMeta.status).toBe('ok');
+    expect(tokenMeta.data?.symbol).toBe('MYT');
+    expect(tokenMeta.data?.name).toBe('My Token');
+    expect(tokenMeta.data?.decimals).toBe(6);
+    expect(tokenMeta.data?.verified).toBe(false);
+
+    const bal = await sepoliaAdapter.getBalances(walletAddr, [
+      {
+        networkId: 'sepolia',
+        contractAddress: customTokenAddr,
+        symbol: 'MYT',
+        name: 'My Token',
+        decimals: 6,
+        verified: false,
+        source: 'onchain_rpc',
+      },
+    ]);
+    expect(bal.status).toBe('ok');
+    const customBal = bal.tokens.find(
+      (t) => t.contractAddress?.toLowerCase() === customTokenAddr.toLowerCase()
+    );
+    expect(customBal?.formattedBalance).toBe('15');
+    expect(customBal?.symbol).toBe('MYT');
+
+    // Solana SPL mint inspection validates parsed mint account on-chain
+    const devnetGenesis = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG';
+    const splMint = 'So11111111111111111111111111111111111111112';
+    globalThis.fetch = vi.fn(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (body.method === 'getGenesisHash') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: devnetGenesis }), {
+          status: 200,
+        });
+      }
+      if (body.method === 'getAccountInfo') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              context: { slot: 10 },
+              value: {
+                lamports: 1000000,
+                owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                executable: false,
+                rentEpoch: 0,
+                space: 82,
+                data: { program: 'spl-token', space: 82, parsed: { type: 'mint', info: { decimals: 9 } } },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const solDev = new SolanaAdapter('solana-devnet', {
+      primaryUrl: 'https://api.devnet.solana.com',
+      timeoutMs: 2000,
+    });
+    const splMeta = await solDev.inspectTokenMetadata(splMint);
+    expect(splMeta.status).toBe('ok');
+    expect(splMeta.data?.decimals).toBe(9);
   });
 });

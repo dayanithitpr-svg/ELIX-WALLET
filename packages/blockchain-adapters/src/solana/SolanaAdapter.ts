@@ -6,15 +6,20 @@ import {
   Transaction,
 } from '@solana/web3.js';
 import {
+  formatProviderFailures,
   getExplorerTxUrl,
+  sanitizeErrorMessage,
   SUPPORTED_NETWORKS,
   WELL_KNOWN_TOKENS,
+  type CustomTokenConfig,
   type FeeEstimate,
   type NetworkBalanceResult,
   type NetworkId,
   type NormalizedTransaction,
+  type ProviderFailureRecord,
   type ProviderResponse,
   type TokenBalance,
+  type TokenMetadataLookupResult,
   type TransactionStatus,
 } from '@wallet/shared';
 import type { AdapterHealthCheck, BlockchainAdapter, RpcEndpointConfig } from '../types.js';
@@ -30,16 +35,7 @@ function formatLamports(lamports: number): string {
 }
 
 function sanitizeRpcError(err: unknown, secrets: string[]): string {
-  let msg = err instanceof Error ? err.message : String(err ?? 'Unknown Solana RPC error');
-  msg = msg
-    .replace(/([?&](?:api-key|apikey|api_key|key|token)=)[^&\s"'`]+/gi, '$1[REDACTED]')
-    .replace(/(\/v2\/)[A-Za-z0-9_-]{8,}/g, '$1[REDACTED]');
-  for (const s of secrets) {
-    if (s && s.length >= 6) {
-      msg = msg.split(s).join('[REDACTED]');
-    }
-  }
-  return msg;
+  return sanitizeErrorMessage(err, secrets, 'Unknown Solana RPC error');
 }
 
 function createTimedFetch(timeoutMs: number): typeof globalThis.fetch {
@@ -114,7 +110,7 @@ export class SolanaAdapter implements BlockchainAdapter {
     const expectedGenesis =
       this.networkId === 'solana' ? SOLANA_MAINNET_GENESIS_HASH : SOLANA_DEVNET_GENESIS_HASH;
 
-    let lastError: unknown;
+    const failures: ProviderFailureRecord[] = [];
     const now = Date.now();
     for (let i = 0; i < this.connections.length; i++) {
       const conn = this.connections[i]!;
@@ -128,6 +124,12 @@ export class SolanaAdapter implements BlockchainAdapter {
 
         if (!cacheValid) {
           const genesisHash = await conn.getGenesisHash();
+          if (typeof genesisHash !== 'string' || !genesisHash.trim()) {
+            this.verifiedEndpointAt.delete(endpoint);
+            throw new Error(
+              `INVALID_GENESIS_RESPONSE: Solana RPC returned invalid genesis hash for ${this.networkId}`
+            );
+          }
           if (genesisHash !== expectedGenesis) {
             this.verifiedEndpointAt.delete(endpoint);
             throw new Error(
@@ -139,10 +141,15 @@ export class SolanaAdapter implements BlockchainAdapter {
         return await fn(conn);
       } catch (err) {
         this.verifiedEndpointAt.delete(endpoint);
-        lastError = err;
+        failures.push({
+          role: i === 0 ? 'primary' : 'backup',
+          error: err,
+        });
       }
     }
-    throw new Error(sanitizeRpcError(lastError ?? 'All Solana RPC endpoints failed', [this.heliusApiKey]));
+    throw new Error(
+      formatProviderFailures(failures, [this.heliusApiKey], 'All Solana RPC endpoints failed')
+    );
   }
 
   isValidAddress(address: string): boolean {
@@ -160,6 +167,7 @@ export class SolanaAdapter implements BlockchainAdapter {
         ok: false,
         status: 'NOT_CONFIGURED',
         latencyMs: null,
+        chainIdVerified: false,
         message: 'API Not Configured: Missing Solana RPC URL',
       };
     }
@@ -179,13 +187,147 @@ export class SolanaAdapter implements BlockchainAdapter {
         ok: false,
         status: msg.includes('429') ? 'RATE_LIMITED' : msg.includes('CLUSTER_MISMATCH') ? 'ERROR' : 'DISCONNECTED',
         latencyMs: Date.now() - start,
-        chainIdVerified: !msg.includes('CLUSTER_MISMATCH'),
+        chainIdVerified: false,
         message: msg,
       };
     }
   }
 
-  async getBalances(address: string): Promise<NetworkBalanceResult> {
+  async inspectTokenMetadata(
+    mintAddress: string
+  ): Promise<ProviderResponse<TokenMetadataLookupResult>> {
+    const net = SUPPORTED_NETWORKS[this.networkId];
+    if (!this.isValidAddress(mintAddress)) {
+      return {
+        status: 'error',
+        provider: this.providerLabel,
+        lastUpdated: null,
+        data: null,
+        message: `Invalid SPL mint address for ${net.name}.`,
+      };
+    }
+
+    const trusted = WELL_KNOWN_TOKENS.find(
+      (t) => t.networkId === this.networkId && t.address === mintAddress
+    );
+    if (trusted) {
+      return {
+        status: 'ok',
+        provider: 'ELIX Verified Token Registry',
+        lastUpdated: new Date().toISOString(),
+        data: {
+          networkId: this.networkId,
+          contractAddress: trusted.address,
+          symbol: trusted.symbol,
+          name: trusted.name,
+          decimals: trusted.decimals,
+          logoUri: trusted.logoUri,
+          coingeckoId: trusted.coingeckoId,
+          verified: true,
+          source: 'trusted_list',
+        },
+      };
+    }
+
+    if (this.connections.length === 0) {
+      return {
+        status: 'api_not_configured',
+        provider: 'Solana RPC Not Configured',
+        lastUpdated: null,
+        data: null,
+        message: `Solana RPC URL not configured for ${net.name}`,
+      };
+    }
+
+    try {
+      const mintPubkey = new PublicKey(mintAddress);
+      const parsedInfo = await this.verifyClusterAndRun((conn) =>
+        conn.getParsedAccountInfo(mintPubkey)
+      );
+      const parsedData = (parsedInfo.value?.data as {
+        parsed?: { type?: string; info?: { decimals?: number } };
+      } | null)?.parsed;
+      if (!parsedInfo.value || parsedData?.type !== 'mint' || typeof parsedData.info?.decimals !== 'number') {
+        return {
+          status: 'error',
+          provider: this.providerLabel,
+          lastUpdated: null,
+          data: null,
+          message: 'Address is not a valid initialized SPL token mint on this network.',
+        };
+      }
+
+      const decimals = parsedData.info.decimals;
+      let symbol = `${mintAddress.slice(0, 4)}...${mintAddress.slice(-4)}`;
+      let name = 'SPL Token';
+      let logoUri: string | undefined;
+
+      if (this.heliusApiKey && this.endpoints[0]?.includes('helius')) {
+        try {
+          const res = await this.timedFetch(this.endpoints[0], {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'getAsset',
+              params: { id: mintAddress },
+            }),
+          });
+          if (res.ok) {
+            const json = (await res.json()) as {
+              result?: {
+                content?: { metadata?: { symbol?: string; name?: string }; links?: { image?: string } };
+                token_info?: { symbol?: string };
+              };
+            };
+            const sym = (
+              json.result?.token_info?.symbol ?? json.result?.content?.metadata?.symbol ?? ''
+            )
+              .replace(/[\r\n\t]+/g, ' ')
+              .trim();
+            const nm = (json.result?.content?.metadata?.name ?? '')
+              .replace(/[\r\n\t]+/g, ' ')
+              .trim();
+            if (sym && sym.length <= 24) symbol = sym;
+            if (nm && nm.length <= 64) name = nm;
+            if (json.result?.content?.links?.image) logoUri = json.result.content.links.image;
+          }
+        } catch {
+          // Optional DAS enrichment failed; fall back to validated on-chain mint decimals
+        }
+      }
+
+      return {
+        status: 'ok',
+        provider: this.providerLabel,
+        lastUpdated: new Date().toISOString(),
+        data: {
+          networkId: this.networkId,
+          contractAddress: mintAddress,
+          symbol,
+          name,
+          decimals,
+          logoUri,
+          verified: false,
+          source: 'onchain_rpc',
+          warning:
+            'Unverified custom SPL mint verified on-chain. Confirm the mint address carefully before transacting.',
+        },
+      };
+    } catch (err) {
+      const msg = sanitizeRpcError(err, [this.heliusApiKey]);
+      return {
+        status: msg.includes('429') ? 'rate_limited' : 'data_unavailable',
+        provider: this.providerLabel,
+        lastUpdated: null,
+        data: null,
+        message: msg,
+      };
+    }
+  }
+
+  async getBalances(address: string, customTokens: CustomTokenConfig[] = []): Promise<NetworkBalanceResult> {
     const net = SUPPORTED_NETWORKS[this.networkId];
     const now = new Date().toISOString();
 
@@ -242,8 +384,14 @@ export class SolanaAdapter implements BlockchainAdapter {
       const knownByMint = new Map(
         WELL_KNOWN_TOKENS.filter((t) => t.networkId === this.networkId).map((t) => [t.address, t])
       );
+      const customByMint = new Map(
+        customTokens
+          .filter((t) => t.networkId === this.networkId && this.isValidAddress(t.contractAddress))
+          .map((t) => [t.contractAddress, t])
+      );
 
       const tokens: TokenBalance[] = [];
+      const seenMints = new Set<string>();
       for (const acc of [...splLegacy.value, ...spl2022.value]) {
         const parsed = acc.account.data.parsed as {
           info?: {
@@ -254,16 +402,34 @@ export class SolanaAdapter implements BlockchainAdapter {
         const mint = parsed.info?.mint;
         const amt = parsed.info?.tokenAmount;
         if (!mint || !amt) continue;
+        seenMints.add(mint);
         const meta = knownByMint.get(mint);
+        const customMeta = customByMint.get(mint);
         tokens.push({
           networkId: this.networkId,
           contractAddress: mint,
-          symbol: meta?.symbol ?? `${mint.slice(0, 4)}...${mint.slice(-4)}`,
-          name: meta?.name ?? 'SPL Token',
+          symbol: meta?.symbol ?? customMeta?.symbol ?? `${mint.slice(0, 4)}...${mint.slice(-4)}`,
+          name: meta?.name ?? customMeta?.name ?? 'SPL Token',
           decimals: amt.decimals,
           rawBalance: amt.amount,
           formattedBalance: amt.uiAmountString ?? '0',
-          coingeckoId: meta?.coingeckoId,
+          coingeckoId: meta?.coingeckoId ?? customMeta?.coingeckoId,
+          logoUri: meta?.logoUri ?? customMeta?.logoUri,
+          isNative: false,
+        });
+      }
+      for (const [mint, customMeta] of customByMint.entries()) {
+        if (seenMints.has(mint)) continue;
+        tokens.push({
+          networkId: this.networkId,
+          contractAddress: mint,
+          symbol: customMeta.symbol,
+          name: customMeta.name,
+          decimals: customMeta.decimals,
+          rawBalance: '0',
+          formattedBalance: '0',
+          coingeckoId: customMeta.coingeckoId,
+          logoUri: customMeta.logoUri,
           isNative: false,
         });
       }

@@ -1,3 +1,8 @@
+import {
+  maskUrlsInText,
+  sanitizeErrorMessage,
+  sanitizeUpstreamResponseBody,
+} from '@wallet/shared';
 import { logger } from './logger.js';
 
 export interface HttpRequestOptions {
@@ -15,7 +20,7 @@ export class ProviderApiError extends Error {
   readonly isRateLimit: boolean;
 
   constructor(providerName: string, statusCode: number, message: string) {
-    super(message);
+    super(maskUrlsInText(sanitizeErrorMessage(message)));
     this.providerName = providerName;
     this.statusCode = statusCode;
     this.isRateLimit = statusCode === 429;
@@ -80,10 +85,13 @@ export async function fetchProviderJson<T>(url: string, opts: HttpRequestOptions
           await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
           continue;
         }
+        const safeDetail = sanitizeUpstreamResponseBody(text, 160);
         throw new ProviderApiError(
           opts.providerName,
           res.status,
-          `${opts.providerName} HTTP ${res.status}: ${text.slice(0, 300)}`
+          safeDetail
+            ? `${opts.providerName} HTTP ${res.status}: ${safeDetail}`
+            : `${opts.providerName} HTTP ${res.status}`
         );
       }
 
@@ -96,11 +104,16 @@ export async function fetchProviderJson<T>(url: string, opts: HttpRequestOptions
       }
       if (attempt === retries) {
         logger.warn(`Provider request failed: ${opts.providerName}`, {
-          error: err instanceof Error ? err.message : String(err),
+          error: maskUrlsInText(sanitizeErrorMessage(err)),
         });
       }
     }
   }
 
-  throw lastErr instanceof Error ? lastErr : new Error(`${opts.providerName} request failed`);
+  if (lastErr instanceof ProviderApiError) {
+    throw lastErr;
+  }
+  throw new Error(
+    maskUrlsInText(sanitizeErrorMessage(lastErr, undefined, `${opts.providerName} request failed`))
+  );
 }

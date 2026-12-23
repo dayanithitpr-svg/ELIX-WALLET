@@ -1,9 +1,9 @@
 import React from 'react';
 import type { ProviderAvailabilityStatus } from '@wallet/shared';
+import { formatTimeShort, formatUserError } from '../utils/presentation';
 
 export function StatusBanner({
   status,
-  provider,
   lastUpdated,
   message,
 }: {
@@ -14,41 +14,46 @@ export function StatusBanner({
 }) {
   const label =
     status === 'api_not_configured'
-      ? 'API Not Configured'
+      ? 'Service Unavailable'
       : status === 'data_unavailable'
-        ? 'Data Unavailable'
+        ? 'Unavailable'
         : status === 'rate_limited'
-          ? 'Rate Limited'
+          ? 'Busy'
           : status === 'error'
-            ? 'Error'
+            ? 'Unavailable'
             : 'Live Data';
 
   const badgeClass =
-    status === 'ok' ? 'badge-ok' : status === 'api_not_configured' ? 'badge-warn' : 'badge-danger';
+    status === 'ok'
+      ? 'badge-ok'
+      : status === 'api_not_configured' || status === 'rate_limited'
+        ? 'badge-warn'
+        : 'badge-danger';
+
+  const safeMessage = message ? formatUserError(message) : undefined;
 
   return (
     <div
+      className="card-subtle"
       style={{
         display: 'flex',
         flexWrap: 'wrap',
         alignItems: 'center',
+        justifyContent: 'space-between',
         gap: 10,
-        padding: '10px 14px',
-        borderRadius: 10,
-        border: '1px solid var(--border)',
-        background: 'var(--bg-elevated)',
-        marginBottom: 14,
+        marginBottom: 16,
         fontSize: 13,
       }}
     >
-      <span className={`badge ${badgeClass}`}>{label}</span>
-      {provider && <span style={{ color: 'var(--text-secondary)' }}>Provider: {provider}</span>}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <span className={`badge ${badgeClass}`}>{label}</span>
+        {safeMessage && <span style={{ color: 'var(--text-secondary)' }}>{safeMessage}</span>}
+      </div>
       {lastUpdated && (
-        <span style={{ color: 'var(--text-muted)' }}>
-          Updated: {new Date(lastUpdated).toLocaleTimeString()}
+        <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+          Updated {formatTimeShort(lastUpdated)}
         </span>
       )}
-      {message && <span style={{ color: 'var(--text-primary)' }}>{message}</span>}
     </div>
   );
 }

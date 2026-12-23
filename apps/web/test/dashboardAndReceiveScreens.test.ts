@@ -48,14 +48,20 @@ vi.mock('lucide-react', () => {
   const Icon = () => null;
   return {
     ArrowDownLeft: Icon,
+    ArrowLeft: Icon,
     ArrowLeftRight: Icon,
     ArrowUpRight: Icon,
+    Banknote: Icon,
     CheckCircle2: Icon,
     Copy: Icon,
     CreditCard: Icon,
     ExternalLink: Icon,
+    Fingerprint: Icon,
     GitBranch: Icon,
+    Globe: Icon,
+    Lock: Icon,
     RefreshCw: Icon,
+    Search: Icon,
     ShieldAlert: Icon,
     ShieldCheck: Icon,
   };

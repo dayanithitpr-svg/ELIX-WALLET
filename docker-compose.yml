@@ -4,17 +4,17 @@ services:
     container_name: aegis-wallet-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: wallet_user
-      POSTGRES_PASSWORD: change_me_in_prod
-      POSTGRES_DB: aegis_wallet
+      POSTGRES_USER: ${POSTGRES_USER:-wallet_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-aegis_wallet}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./apps/backend/src/db/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
       - ./apps/backend/src/db/migrations/002_api_health_and_price_cache.sql:/docker-entrypoint-initdb.d/002_api_health_and_price_cache.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U wallet_user -d aegis_wallet"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 5

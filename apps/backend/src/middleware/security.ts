@@ -147,7 +147,17 @@ export interface AuthenticatedRequest extends Request {
     email?: string;
     provider: 'google' | 'email' | 'local';
     role: 'user' | 'admin';
+    tokenVersion?: number;
   };
+}
+
+const minTokenVersionByUser = new Map<string, number>();
+
+export function setMinimumTokenVersion(userId: string, minVersion: number): void {
+  const prev = minTokenVersionByUser.get(userId) ?? 1;
+  if (minVersion > prev) {
+    minTokenVersionByUser.set(userId, minVersion);
+  }
 }
 
 export interface AuthSecurityConfig {
@@ -188,8 +198,14 @@ function parseBearerAuth(
     email?: string;
     provider?: 'google' | 'email' | 'local';
     role?: 'user' | 'admin';
+    tv?: number;
   };
   if (!decoded.sub) return null;
+
+  const minVersion = minTokenVersionByUser.get(decoded.sub) ?? 1;
+  if (typeof decoded.tv === 'number' && decoded.tv < minVersion) {
+    return null;
+  }
 
   // Admin privileges require BOTH a signed admin claim AND an explicit server-side admin allowlist match.
   const isAdmin =
@@ -200,6 +216,7 @@ function parseBearerAuth(
     email: decoded.email,
     provider: decoded.provider ?? 'local',
     role: isAdmin ? 'admin' : 'user',
+    tokenVersion: typeof decoded.tv === 'number' ? decoded.tv : 1,
   };
 }
 
@@ -234,5 +251,21 @@ export function requireJwtAuth(configOrSecret: string | AuthSecurityConfig) {
         message: 'Invalid or expired authentication token.',
       });
     }
+  };
+}
+
+export function requireAdminAuth(configOrSecret: string | AuthSecurityConfig) {
+  const jwtGate = requireJwtAuth(configOrSecret);
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    jwtGate(req, res, () => {
+      if (req.authUser?.role !== 'admin') {
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'Administrator privileges are required for this endpoint.',
+        });
+        return;
+      }
+      next();
+    });
   };
 }

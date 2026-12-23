@@ -1,11 +1,12 @@
-import React from 'react';
+import React, { useId } from 'react';
 import type { MarketChartPoint } from '@wallet/shared';
 
 export function PriceChart({ points, height = 220 }: { points: MarketChartPoint[]; height?: number }) {
+  const gradientId = useId();
   if (!points || points.length < 2) {
     return (
-      <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
-        Chart data unavailable
+      <div style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
+        Price history is currently unavailable
       </div>
     );
   }
@@ -23,18 +24,23 @@ export function PriceChart({ points, height = 220 }: { points: MarketChartPoint[
   });
 
   const isUp = prices[prices.length - 1]! >= prices[0]!;
-  const stroke = isUp ? '#10b981' : '#ef4444';
+  const stroke = isUp ? '#047857' : '#dc2626';
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', height }}>
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      style={{ width: '100%', height, display: 'block' }}
+      role="img"
+      aria-label="Price trend chart"
+    >
       <defs>
-        <linearGradient id="priceFill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={stroke} stopOpacity="0.28" />
+        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={stroke} stopOpacity="0.22" />
           <stop offset="100%" stopColor={stroke} stopOpacity="0.0" />
         </linearGradient>
       </defs>
       <polygon
-        fill="url(#priceFill)"
+        fill={`url(#${gradientId})`}
         points={`0,${height} ${coords.join(' ')} ${width},${height}`}
       />
       <polyline fill="none" stroke={stroke} strokeWidth="2.5" points={coords.join(' ')} />

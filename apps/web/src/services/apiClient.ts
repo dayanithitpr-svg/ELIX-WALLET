@@ -2,20 +2,33 @@ import type {
   ApiProviderHealth,
   BridgeQuote,
   BridgeQuoteRequest,
+  CandleTimeframe,
+  CustomTokenConfig,
   FeeEstimate,
+  FeeOperationType,
   FiatRampInfo,
   FiatRampSessionRequest,
+  MarketCandlesPayload,
   MarketChartPoint,
   MarketCoin,
+  MarketPairOption,
+  MarketVenueType,
   NetworkBalanceResult,
   NetworkId,
   NormalizedTransaction,
+  PlatformFeeCalculationResult,
+  PlatformFeePolicy,
+  PlatformTreasuryConfig,
   PortfolioSummary,
   PriceAlertRule,
   ProviderResponse,
+  RevenueCollectionStatus,
+  SwapNetworkCapability,
   SwapQuote,
   SwapQuoteRequest,
+  TokenMetadataLookupResult,
   TransactionSimulationResult,
+  TransactionStatus,
   TrendingCoin,
 } from '@wallet/shared';
 
@@ -92,6 +105,9 @@ const AUTH_EXEMPT_REFRESH_PATHS = new Set([
   '/api/auth/refresh',
   '/api/auth/logout',
   '/api/auth/google',
+  '/api/auth/password/forgot',
+  '/api/auth/password/verify-otp',
+  '/api/auth/password/reset',
 ]);
 
 async function refreshStoredSession(): Promise<AuthSession | null> {
@@ -134,7 +150,17 @@ async function refreshStoredSession(): Promise<AuthSession | null> {
   return inflightRefresh;
 }
 
-async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = true): Promise<T> {
+const inflightReadRequests = new Map<string, Promise<unknown>>();
+
+export function clearInflightRequestCache(): void {
+  inflightReadRequests.clear();
+}
+
+async function executeJsonFetch<T>(
+  path: string,
+  init: RequestInit | undefined,
+  allowRefresh: boolean
+): Promise<T> {
   const session = readAuthStorage();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -157,7 +183,7 @@ async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = t
   ) {
     const refreshed = await refreshStoredSession();
     if (refreshed?.accessToken) {
-      return requestJson<T>(
+      return executeJsonFetch<T>(
         path,
         {
           ...init,
@@ -181,8 +207,33 @@ async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = t
   return data as T;
 }
 
+async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = true): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const isDedupable =
+    method === 'GET' ||
+    (method === 'POST' &&
+      (path === '/api/portfolio/summary' || path === '/api/networks/history/batch'));
+
+  if (!isDedupable) {
+    return executeJsonFetch<T>(path, init, allowRefresh);
+  }
+
+  const bodyKey = typeof init?.body === 'string' ? init.body : '';
+  const key = `${method}:${path}:${bodyKey}`;
+  const existing = inflightReadRequests.get(key) as Promise<T> | undefined;
+  if (existing) {
+    return existing;
+  }
+
+  const promise = executeJsonFetch<T>(path, init, allowRefresh).finally(() => {
+    inflightReadRequests.delete(key);
+  });
+  inflightReadRequests.set(key, promise);
+  return promise;
+}
+
 export const apiClient = {
-  getHealth: () =>
+  getHealth: (force = false) =>
     requestJson<{
       overall: string;
       environment: string;
@@ -201,7 +252,7 @@ export const apiClient = {
         error?: string;
         checkedAt: string;
       }>;
-    }>('/api/health'),
+    }>(force ? '/api/health?force=true' : '/api/health'),
 
   registerWalletMetadata: (payload: {
     walletFingerprint: string;
@@ -273,20 +324,107 @@ export const apiClient = {
     }
   },
 
+  changeAccountPassword: async (payload: { currentPassword: string; newPassword: string }) => {
+    const res = await requestJson<{
+      changed: boolean;
+      sessionsRevoked: boolean;
+      accessToken: string;
+      refreshToken: string;
+      message: string;
+    }>('/api/auth/password/change', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const existing = readAuthStorage();
+    if (existing && res.accessToken && res.refreshToken) {
+      writeAuthStorage({
+        ...existing,
+        accessToken: res.accessToken,
+        refreshToken: res.refreshToken,
+      });
+    }
+    return res;
+  },
+
+  requestPasswordResetOtp: (email: string) =>
+    requestJson<{
+      requested: boolean;
+      cooldownSeconds: number;
+      expiryMinutes: number;
+      message: string;
+    }>(
+      '/api/auth/password/forgot',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      },
+      false
+    ),
+
+  verifyPasswordResetOtp: (email: string, otp: string) =>
+    requestJson<{ verified: boolean }>(
+      '/api/auth/password/verify-otp',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email, otp }),
+      },
+      false
+    ),
+
+  resetPasswordWithOtp: async (payload: { email: string; otp: string; newPassword: string }) => {
+    const res = await requestJson<{
+      reset: boolean;
+      sessionsRevoked: boolean;
+      message: string;
+    }>(
+      '/api/auth/password/reset',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      false
+    );
+    writeAuthStorage(null);
+    return res;
+  },
+
   getPortfolioSummary: (addresses: {
     evmAddress?: string;
     bitcoinAddress?: string;
     solanaAddress?: string;
     bitcoinTestnetAddress?: string;
     includeTestnets?: boolean;
+    customTokens?: CustomTokenConfig[];
   }) =>
     requestJson<PortfolioSummary>('/api/portfolio/summary', {
       method: 'POST',
       body: JSON.stringify(addresses),
     }),
 
-  getNetworkBalances: (networkId: NetworkId, address: string) =>
-    requestJson<NetworkBalanceResult>(`/api/networks/${networkId}/balances/${address}`),
+  getNetworkBalances: (
+    networkId: NetworkId,
+    address: string,
+    customTokens?: CustomTokenConfig[],
+    signal?: AbortSignal
+  ) => {
+    const filtered = (customTokens ?? []).filter((t) => t.networkId === networkId);
+    const qs =
+      filtered.length > 0
+        ? `?customTokens=${encodeURIComponent(JSON.stringify(filtered))}`
+        : '';
+    return requestJson<NetworkBalanceResult>(`/api/networks/${networkId}/balances/${address}${qs}`, {
+      signal,
+    });
+  },
+
+  inspectTokenMetadata: (networkId: NetworkId, contractAddress: string) =>
+    requestJson<ProviderResponse<TokenMetadataLookupResult>>(
+      `/api/networks/${networkId}/tokens/inspect`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ contractAddress }),
+      }
+    ),
 
   getNetworkFees: (networkId: NetworkId, from?: string, to?: string) => {
     const q = new URLSearchParams();
@@ -295,10 +433,58 @@ export const apiClient = {
     return requestJson<ProviderResponse<FeeEstimate>>(`/api/networks/${networkId}/fees?${q.toString()}`);
   },
 
-  getNetworkHistory: (networkId: NetworkId, address: string) =>
-    requestJson<ProviderResponse<NormalizedTransaction[]>>(
-      `/api/networks/${networkId}/history/${address}`
-    ),
+  getNetworksStatus: () =>
+    requestJson<{
+      networkEnvironment: string;
+      mainnetTransactionsEnabled: boolean;
+      networks: Array<{ id: NetworkId; isTestnet: boolean }>;
+    }>('/api/networks'),
+
+  getTransactionStatus: (networkId: NetworkId, txHash: string) =>
+    requestJson<
+      ProviderResponse<{
+        status: TransactionStatus;
+        confirmations: number;
+        blockNumber?: number | null;
+      }>
+    >(`/api/networks/${networkId}/tx/${encodeURIComponent(txHash)}/status`),
+
+  getNetworkHistory: (
+    networkId: NetworkId,
+    address: string,
+    limit?: number,
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams();
+    if (limit && Number.isFinite(limit) && limit > 0) {
+      params.set('limit', String(Math.floor(limit)));
+    }
+    const query = params.toString();
+    return requestJson<ProviderResponse<NormalizedTransaction[]>>(
+      `/api/networks/${networkId}/history/${address}${query ? `?${query}` : ''}`,
+      { signal }
+    );
+  },
+
+  getBatchNetworkHistory: (payload: {
+    targets: Array<{ networkId: NetworkId; address: string }>;
+    limit?: number;
+    offset?: number;
+    fresh?: boolean;
+  }) =>
+    requestJson<{
+      status: string;
+      transactions: NormalizedTransaction[];
+      totalCount: number;
+      offset: number;
+      limit: number;
+      hasMore: boolean;
+      unavailableNetworks: NetworkId[];
+      lastUpdated: string;
+    }>('/api/networks/history/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   prepareEvmTx: (networkId: NetworkId, body: Record<string, unknown>) =>
     requestJson<{ status: string; unsignedTx: Record<string, any> }>(
@@ -337,10 +523,25 @@ export const apiClient = {
       { method: 'POST', body: JSON.stringify({ networkId, address }) }
     ),
 
-  broadcastTransaction: (networkId: NetworkId, signedPayload: string, walletAddress?: string) =>
+  broadcastTransaction: (
+    networkId: NetworkId,
+    signedPayload: string,
+    walletAddress?: string,
+    metadata?: {
+      toAddress?: string;
+      amount?: string;
+      symbol?: string;
+      tokenIdentifier?: string;
+      txType?: 'send' | 'swap' | 'bridge' | 'approval';
+    }
+  ) =>
     requestJson<ProviderResponse<{ txHash: string }>>(`/api/networks/${networkId}/broadcast`, {
       method: 'POST',
-      body: JSON.stringify({ signedPayload, walletAddress }),
+      body: JSON.stringify({
+        signedPayload,
+        walletAddress,
+        ...(metadata ?? {}),
+      }),
     }),
 
   getTopMarkets: (page = 1, perPage = 50) =>
@@ -356,6 +557,28 @@ export const apiClient = {
   getCoinDetails: (coinId: string, days = 7) =>
     requestJson<ProviderResponse<{ coin: any; chartUsd: MarketChartPoint[] }>>(
       `/api/market/coins/${encodeURIComponent(coinId)}?days=${days}`
+    ),
+
+  getMarketPairs: (params?: {
+    venue?: MarketVenueType;
+    networkId?: NetworkId;
+    q?: string;
+  }) => {
+    const query = new URLSearchParams();
+    if (params?.venue) query.set('venue', params.venue);
+    if (params?.networkId) query.set('networkId', params.networkId);
+    if (params?.q?.trim()) query.set('q', params.q.trim());
+    const qs = query.toString();
+    return requestJson<{ status: string; pairs: MarketPairOption[] }>(
+      `/api/market/pairs${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  getMarketCandles: (pairId: string, timeframe: CandleTimeframe, limit = 160) =>
+    requestJson<ProviderResponse<MarketCandlesPayload>>(
+      `/api/market/candles?pairId=${encodeURIComponent(pairId)}&timeframe=${encodeURIComponent(
+        timeframe
+      )}&limit=${limit}`
     ),
 
   listPriceAlerts: () => requestJson<{ alerts: PriceAlertRule[] }>('/api/market/alerts'),
@@ -374,6 +597,9 @@ export const apiClient = {
   deletePriceAlert: (id: string) =>
     requestJson<{ removed: boolean }>(`/api/market/alerts/${id}`, { method: 'DELETE' }),
 
+  getSwapNetworks: () =>
+    requestJson<{ networks: SwapNetworkCapability[] }>('/api/trade/swap/networks'),
+
   getSwapTokens: (networkId: NetworkId) =>
     requestJson<{ networkId: NetworkId; tokens: Array<{ address: string; symbol: string; name: string; decimals: number; isNative: boolean }> }>(
       `/api/trade/swap/tokens/${networkId}`
@@ -385,10 +611,11 @@ export const apiClient = {
       { method: 'POST', body: JSON.stringify(body) }
     ),
 
-  getSwapQuote: (body: SwapQuoteRequest) =>
+  getSwapQuote: (body: SwapQuoteRequest, signal?: AbortSignal) =>
     requestJson<ProviderResponse<SwapQuote>>('/api/trade/swap/quote', {
       method: 'POST',
       body: JSON.stringify(body),
+      signal,
     }),
 
   getBridgeQuote: (body: BridgeQuoteRequest) =>
@@ -406,4 +633,87 @@ export const apiClient = {
     }),
 
   getAuditLogs: () => requestJson<{ logs: any[] }>('/api/security/audit-logs'),
+
+  getStoredTransactions: (
+    params?: { networkId?: NetworkId; limit?: number },
+    signal?: AbortSignal
+  ) => {
+    const query = new URLSearchParams();
+    if (params?.networkId) query.set('networkId', params.networkId);
+    if (params?.limit) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return requestJson<{ status: string; transactions: NormalizedTransaction[] }>(
+      `/api/networks/transactions/stored${qs ? `?${qs}` : ''}`,
+      { signal }
+    );
+  },
+
+  getFeePreview: (body: {
+    networkId: NetworkId;
+    operationType: FeeOperationType;
+    amountBaseUnits: string;
+    assetDecimals: number;
+    assetSymbol: string;
+    userAddress?: string;
+  }) =>
+    requestJson<{ status: string; preview: PlatformFeeCalculationResult }>(
+      '/api/trade/fees/preview',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  getAdminRevenueSummary: () =>
+    requestJson<{
+      feeCollectionEnabled: boolean;
+      defaultPolicyVersion: string;
+      totalCollectedCount: number;
+      totalCollectedByAsset: Array<{ asset: string; totalAmount: string; count: number }>;
+      pendingCount: number;
+      pendingByAsset: Array<{ asset: string; totalAmount: string; count: number }>;
+      failedCount: number;
+      byNetwork: Array<{
+        networkId: NetworkId;
+        networkName: string;
+        asset: string;
+        collectedAmount: string;
+        count: number;
+      }>;
+      byToken: Array<{ asset: string; collectedAmount: string; count: number }>;
+      byOperationType: Array<{
+        operationType: FeeOperationType;
+        asset: string;
+        collectedAmount: string;
+        count: number;
+      }>;
+      byDate: Array<{ date: string; asset: string; collectedAmount: string; count: number }>;
+      treasuries: PlatformTreasuryConfig[];
+      recentEntries: Array<{
+        id: string;
+        networkId: NetworkId;
+        txHash: string;
+        userId: string | null;
+        walletAddress: string;
+        operationType: FeeOperationType;
+        feeAmount: string;
+        feeAsset: string;
+        treasuryRecipient: string;
+        feePolicyVersion: string;
+        collectionStatus: RevenueCollectionStatus;
+        explorerUrl: string | null;
+        createdAt: string;
+        updatedAt: string;
+      }>;
+    }>('/api/admin/revenue/summary'),
+
+  getAdminTreasuryConfigs: () =>
+    requestJson<{
+      feeCollectionEnabled: boolean;
+      policies: Record<FeeOperationType, PlatformFeePolicy>;
+      treasuries: PlatformTreasuryConfig[];
+    }>('/api/admin/revenue/treasury'),
+
+  reconcileRevenueLedger: () =>
+    requestJson<{ status: string; checked: number; updated: number }>(
+      '/api/admin/revenue/reconcile',
+      { method: 'POST' }
+    ),
 };

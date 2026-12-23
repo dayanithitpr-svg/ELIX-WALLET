@@ -1,14 +1,27 @@
 import crypto from 'node:crypto';
-import type {
-  MarketChartPoint,
-  MarketCoin,
-  PriceAlertRule,
-  ProviderResponse,
-  TrendingCoin,
+import {
+  isValidTimeframe,
+  type CandleTimeframe,
+  type MarketCandlesPayload,
+  type MarketChartPoint,
+  type MarketCoin,
+  type MarketPairOption,
+  type MarketTickerSnapshot,
+  type MarketVenueType,
+  type NetworkId,
+  type PriceAlertRule,
+  type ProviderResponse,
+  type TrendingCoin,
 } from '@wallet/shared';
 import type { AppConfig } from '../config/env.js';
 import type { DataStores } from '../db/pool.js';
 import { fetchProviderJson, ProviderApiError } from '../utils/httpClient.js';
+import {
+  ALL_PRESET_PAIRS,
+  BinanceCandleProvider,
+  GeckoTerminalDexProvider,
+  resolveMarketPair,
+} from './candleProviders.js';
 
 interface CoinGeckoMarketRow {
   id: string;
@@ -32,11 +45,16 @@ interface ScopedPriceAlert extends PriceAlertRule {
 
 export class MarketService {
   private readonly alerts = new Map<string, ScopedPriceAlert>();
+  private readonly binanceProvider: BinanceCandleProvider;
+  private readonly dexProvider: GeckoTerminalDexProvider;
 
   constructor(
     private readonly config: AppConfig,
     private readonly stores: DataStores
-  ) {}
+  ) {
+    this.binanceProvider = new BinanceCandleProvider(config);
+    this.dexProvider = new GeckoTerminalDexProvider(config);
+  }
 
   private deriveAlertOwnerKey(userId: string): string {
     return crypto
@@ -588,5 +606,148 @@ export class MarketService {
       }
     }
     return triggered;
+  }
+
+  async getSupportedPairs(filter?: {
+    venueType?: MarketVenueType;
+    networkId?: NetworkId;
+    query?: string;
+  }): Promise<MarketPairOption[]> {
+    const q = filter?.query?.trim().toLowerCase() ?? '';
+    let baseList = ALL_PRESET_PAIRS.filter((p) => {
+      if (filter?.venueType && p.venueType !== filter.venueType) return false;
+      if (filter?.networkId && p.venueType === 'dex' && p.networkId !== filter.networkId) return false;
+      if (!q) return true;
+      return (
+        p.symbol.toLowerCase().includes(q) ||
+        p.venueName.toLowerCase().includes(q) ||
+        (p.poolAddress?.toLowerCase().includes(q) ?? false)
+      );
+    });
+
+    if (
+      q.length >= 2 &&
+      filter?.venueType === 'dex' &&
+      filter?.networkId &&
+      baseList.length < 5
+    ) {
+      const livePools = await this.dexProvider.searchPools(filter.networkId, q);
+      const seenIds = new Set(baseList.map((p) => p.id));
+      for (const pool of livePools) {
+        if (!seenIds.has(pool.id)) {
+          baseList = [...baseList, pool];
+          seenIds.add(pool.id);
+        }
+      }
+    }
+
+    return baseList;
+  }
+
+  async getCandles(params: {
+    pairId: string;
+    timeframe: CandleTimeframe;
+    limit?: number;
+    bypassCache?: boolean;
+  }): Promise<ProviderResponse<MarketCandlesPayload>> {
+    const pair = resolveMarketPair(params.pairId);
+    if (!pair) {
+      return {
+        status: 'data_unavailable',
+        provider: 'MarketRouter',
+        lastUpdated: null,
+        data: null,
+        message: 'Unsupported trading pair or DEX pool.',
+      };
+    }
+
+    if (!isValidTimeframe(params.timeframe)) {
+      return {
+        status: 'data_unavailable',
+        provider: 'MarketRouter',
+        lastUpdated: null,
+        data: null,
+        message: 'Unsupported candle timeframe.',
+      };
+    }
+
+    const limit = Math.min(500, Math.max(20, params.limit ?? 200));
+    const cacheKey = `market:candles:${pair.id}:${params.timeframe}:${limit}`;
+    if (!params.bypassCache) {
+      const cached = await this.stores.cache.getJson<{
+        data: MarketCandlesPayload;
+        provider: string;
+        lastUpdated: string;
+      }>(cacheKey);
+      if (cached) {
+        return {
+          status: 'ok',
+          provider: cached.provider,
+          lastUpdated: cached.lastUpdated,
+          data: cached.data,
+        };
+      }
+    }
+
+    const provider = pair.venueType === 'cex' ? this.binanceProvider : this.dexProvider;
+    const res = await provider.fetchHistoricalCandles({
+      pair,
+      timeframe: params.timeframe,
+      limit,
+    });
+
+    if (res.status !== 'ok' || !res.data) {
+      return {
+        status: res.status,
+        provider: res.provider,
+        lastUpdated: null,
+        data: null,
+        message: res.message,
+      };
+    }
+
+    const payload: MarketCandlesPayload = {
+      pair,
+      timeframe: params.timeframe,
+      ticker: res.data.ticker,
+      candles: res.data.candles,
+      streamMode: pair.venueType === 'cex' ? 'websocket' : 'poll',
+    };
+
+    const ttlSeconds =
+      params.timeframe === '1m' || params.timeframe === '5m'
+        ? 15
+        : params.timeframe === '15m' || params.timeframe === '1h'
+          ? 45
+          : 120;
+
+    const updatedIso = res.lastUpdated ?? new Date().toISOString();
+    await this.stores.cache.setJson(
+      cacheKey,
+      { data: payload, provider: res.provider, lastUpdated: updatedIso },
+      ttlSeconds
+    );
+
+    return {
+      status: 'ok',
+      provider: res.provider,
+      lastUpdated: updatedIso,
+      data: payload,
+    };
+  }
+
+  async getPairTicker(pairId: string): Promise<ProviderResponse<MarketTickerSnapshot>> {
+    const pair = resolveMarketPair(pairId);
+    if (!pair) {
+      return {
+        status: 'data_unavailable',
+        provider: 'MarketRouter',
+        lastUpdated: null,
+        data: null,
+        message: 'Unsupported trading pair.',
+      };
+    }
+    const provider = pair.venueType === 'cex' ? this.binanceProvider : this.dexProvider;
+    return provider.fetchTicker(pair);
   }
 }
