@@ -2,12 +2,16 @@ import { HDKey } from '@scure/bip32';
 import { hmac } from '@noble/hashes/hmac';
 import { sha512 } from '@noble/hashes/sha512';
 import { sha256 } from '@noble/hashes/sha256';
-import { bytesToHex } from '@noble/hashes/utils';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import * as bitcoin from 'bitcoinjs-lib';
 import { Keypair as SolanaKeypair } from '@solana/web3.js';
 import { privateKeyToAccount } from 'viem/accounts';
 import type { DerivedAccountAddresses } from '@wallet/shared';
 import { mnemonicToSeedBytes } from './mnemonic.js';
+import {
+  parseAndValidatePrivateKey,
+  parseImportedPrivateKeyToken,
+} from './privateKeyImport.js';
 
 const HARDENED_OFFSET = 0x80000000;
 const ED25519_CURVE = new TextEncoder().encode('ed25519 seed');
@@ -145,11 +149,56 @@ export function deriveAllAddressesFromSeed(
 }
 
 export function deriveAllAddresses(
-  mnemonic: string,
+  mnemonicOrSecretToken: string,
   accountIndex = 0,
   label?: string
 ): DerivedAccountAddresses {
-  const seed = mnemonicToSeedBytes(mnemonic);
+  const imported = parseImportedPrivateKeyToken(mnemonicOrSecretToken);
+  if (imported) {
+    assertAccountIndex(accountIndex);
+    const keyBytes = hexToBytes(imported.secretHex);
+    try {
+      let evmAddress = '';
+      let bitcoinAddress = '';
+      let bitcoinTestnetAddress = '';
+      let solanaAddress = '';
+
+      if (imported.family === 'evm') {
+        evmAddress = privateKeyToAccount(`0x${imported.secretHex}` as `0x${string}`).address;
+      } else if (imported.family === 'bitcoin' || imported.family === 'bitcoin-testnet') {
+        const res = parseAndValidatePrivateKey(imported.family, imported.secretHex);
+        if (!res.valid) throw new Error(res.error ?? 'Invalid imported Bitcoin key');
+        if (imported.family === 'bitcoin') bitcoinAddress = res.address;
+        else bitcoinTestnetAddress = res.address;
+      } else if (imported.family === 'solana') {
+        const kp =
+          keyBytes.length === 64
+            ? SolanaKeypair.fromSecretKey(keyBytes)
+            : SolanaKeypair.fromSeed(keyBytes);
+        solanaAddress = kp.publicKey.toBase58();
+      }
+
+      return {
+        accountIndex,
+        label: label ?? `Imported Account`,
+        evmAddress,
+        bitcoinAddress,
+        bitcoinTestnetAddress,
+        solanaAddress,
+        derivationPaths: {
+          evm: imported.family === 'evm' ? 'Imported Private Key' : 'Not derived',
+          bitcoin: imported.family === 'bitcoin' ? 'Imported Private Key' : 'Not derived',
+          bitcoinTestnet:
+            imported.family === 'bitcoin-testnet' ? 'Imported Private Key' : 'Not derived',
+          solana: imported.family === 'solana' ? 'Imported Private Key' : 'Not derived',
+        },
+      };
+    } finally {
+      keyBytes.fill(0);
+    }
+  }
+
+  const seed = mnemonicToSeedBytes(mnemonicOrSecretToken);
   try {
     return deriveAllAddressesFromSeed(seed, accountIndex, label);
   } finally {

@@ -4,6 +4,7 @@ import {
   SUPPORTED_NETWORKS,
   TESTNET_NETWORK_IDS,
   type CustomTokenConfig,
+  type DerivedAccountAddresses,
   type MarketCoin,
   type NetworkBalanceResult,
   type NetworkId,
@@ -535,6 +536,19 @@ function readCachedPortfolioEntry(cacheKey: string): { data: PortfolioWithChange
     return entry;
   }
   return null;
+}
+
+export function getCachedAccountPortfolioSummary(
+  account: DerivedAccountAddresses,
+  includeTestnets: boolean,
+  customTokens: CustomTokenConfig[] = []
+): PortfolioWithChange | null {
+  const customTokenSignature = customTokens
+    .map((t) => `${t.networkId}:${t.contractAddress.toLowerCase()}`)
+    .sort()
+    .join(',');
+  const key = `${account.evmAddress}:${account.bitcoinAddress}:${account.solanaAddress}:${account.bitcoinTestnetAddress}:${includeTestnets}:${customTokenSignature}`;
+  return readCachedPortfolioEntry(key)?.data ?? null;
 }
 
 export function usePortfolioData() {

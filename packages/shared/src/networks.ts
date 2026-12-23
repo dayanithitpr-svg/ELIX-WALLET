@@ -655,3 +655,123 @@ export function getConfiguredAssetsForNetwork(
     tokens: Array.from(byAddr.values()),
   };
 }
+
+export interface ParsedScannedRecipientResult {
+  valid: boolean;
+  address: string;
+  parsedScheme?: 'ethereum' | 'bitcoin' | 'solana';
+  parsedChainId?: number;
+  reason?: string;
+}
+
+/**
+ * Parses a scanned QR string or payment URI (EIP-681, BIP-21, Solana Pay) and validates
+ * it strictly against the currently selected network without ever silently switching networks.
+ */
+export function parseAndValidateScannedRecipient(
+  networkId: NetworkId,
+  rawQrText: string
+): ParsedScannedRecipientResult {
+  const net = SUPPORTED_NETWORKS[networkId];
+  const raw = rawQrText.trim();
+  if (!net || !raw) {
+    return { valid: false, address: '', reason: 'Scanned QR code is empty.' };
+  }
+
+  let scheme: 'ethereum' | 'bitcoin' | 'solana' | undefined;
+  let body = raw;
+  const schemeMatch = /^(ethereum|bitcoin|solana):(.*)$/i.exec(raw);
+  if (schemeMatch) {
+    scheme = schemeMatch[1]!.toLowerCase() as 'ethereum' | 'bitcoin' | 'solana';
+    body = (schemeMatch[2] ?? '').replace(/^\/+/, '');
+    if (
+      (scheme === 'ethereum' && net.family !== 'evm') ||
+      (scheme === 'bitcoin' && net.family !== 'bitcoin') ||
+      (scheme === 'solana' && net.family !== 'solana')
+    ) {
+      return {
+        valid: false,
+        address: '',
+        parsedScheme: scheme,
+        reason: `Scanned ${scheme} payment QR does not match selected network ${net.name}.`,
+      };
+    }
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+    return {
+      valid: false,
+      address: '',
+      reason: `Unsupported QR URI scheme for ${net.name}.`,
+    };
+  }
+
+  const [pathPart = '', queryPart = ''] = body.split('?');
+  let extractedAddress = pathPart.trim();
+  let parsedChainId: number | undefined;
+
+  if (scheme === 'ethereum' || (net.family === 'evm' && pathPart.includes('@'))) {
+    const atIdx = pathPart.indexOf('@');
+    if (atIdx !== -1) {
+      extractedAddress = pathPart.slice(0, atIdx).trim();
+      const chainRaw = pathPart.slice(atIdx + 1).trim();
+      if (!/^\d+$/.test(chainRaw)) {
+        return {
+          valid: false,
+          address: '',
+          parsedScheme: scheme,
+          reason: 'Malformed chain ID in scanned EIP-681 payment QR.',
+        };
+      }
+      parsedChainId = Number(chainRaw);
+      if (net.chainId !== null && parsedChainId !== net.chainId) {
+        return {
+          valid: false,
+          address: '',
+          parsedScheme: scheme,
+          parsedChainId,
+          reason: `Scanned QR targets Chain ID ${parsedChainId}, which does not match ${net.name} (Chain ID ${net.chainId}).`,
+        };
+      }
+    }
+  }
+
+  if (net.family === 'solana' && queryPart) {
+    const params = new URLSearchParams(queryPart);
+    const cluster = params.get('cluster')?.trim().toLowerCase();
+    if (cluster) {
+      if (networkId === 'solana' && (cluster === 'devnet' || cluster === 'testnet')) {
+        return {
+          valid: false,
+          address: '',
+          parsedScheme: scheme,
+          reason: `Scanned Solana ${cluster} QR cannot be used on Solana Mainnet.`,
+        };
+      }
+      if (networkId === 'solana-devnet' && (cluster === 'mainnet' || cluster === 'mainnet-beta')) {
+        return {
+          valid: false,
+          address: '',
+          parsedScheme: scheme,
+          reason: 'Scanned Solana Mainnet QR cannot be used on Solana Devnet.',
+        };
+      }
+    }
+  }
+
+  const addrCheck = isValidRecipientAddressForNetwork(networkId, extractedAddress);
+  if (!addrCheck.valid) {
+    return {
+      valid: false,
+      address: '',
+      parsedScheme: scheme,
+      parsedChainId,
+      reason: addrCheck.reason ?? `Invalid recipient address for ${net.name}.`,
+    };
+  }
+
+  return {
+    valid: true,
+    address: extractedAddress,
+    parsedScheme: scheme,
+    parsedChainId,
+  };
+}

@@ -20,6 +20,7 @@ import {
   verifyPin,
   validateWalletPin,
   rotateVaultPin,
+  parseAndValidatePrivateKey,
   PIN_MIN_LENGTH,
   PIN_MAX_LENGTH,
   signEvmTransaction,
@@ -245,5 +246,74 @@ describe('wallet-core client-side signing', () => {
     const signedBase64 = signSolanaSerializedTransaction(TEST_MNEMONIC, 0, unsignedBase64);
     const parsed = Transaction.from(Buffer.from(signedBase64, 'base64'));
     expect(parsed.verifySignatures()).toBe(true);
+  });
+
+  it('validates single-chain EVM, Bitcoin, Bitcoin Testnet, and Solana private keys and signs locally', async () => {
+    // Ephemeral generated / deterministic test keys only (no real funds)
+    const evmParsed = parseAndValidatePrivateKey(
+      'evm',
+      '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318'
+    );
+    expect(evmParsed.valid).toBe(true);
+    expect(evmParsed.address).toMatch(/^0x[0-9a-fA-F]{40}$/);
+    const evmAddrs = deriveAllAddresses(evmParsed.secretToken!, 0, 'Imported EVM');
+    expect(evmAddrs.evmAddress).toBe(evmParsed.address);
+    expect(evmAddrs.bitcoinAddress).toBe('');
+    expect(evmAddrs.solanaAddress).toBe('');
+
+    const evmSigned = await signEvmTransaction(evmParsed.secretToken!, 0, {
+      chainId: 11155111,
+      to: '0x000000000000000000000000000000000000dead',
+      value: parseEther('0.001'),
+      nonce: 1,
+      gas: 21000n,
+      maxFeePerGas: 10_000_000_000n,
+      maxPriorityFeePerGas: 1_000_000_000n,
+    });
+    expect(evmSigned.startsWith('0x02')).toBe(true);
+
+    // Bitcoin Testnet key (hex and address prefix tb1)
+    const btcTestParsed = parseAndValidatePrivateKey(
+      'bitcoin-testnet',
+      '1111111111111111111111111111111111111111111111111111111111111111'
+    );
+    expect(btcTestParsed.valid).toBe(true);
+    expect(btcTestParsed.address.startsWith('tb1')).toBe(true);
+    expect(() =>
+      signBitcoinTransaction(btcTestParsed.secretToken!, 0, {
+        inputs: [],
+        toAddress: btcTestParsed.address,
+        amountSats: 1000,
+        changeAddress: btcTestParsed.address,
+        feeSats: 200,
+        testnet: false,
+      })
+    ).toThrow(/not configured for Bitcoin Mainnet/);
+
+    // Solana ephemeral keypair JSON secret array
+    const solKp = Keypair.generate();
+    const solParsed = parseAndValidatePrivateKey(
+      'solana',
+      JSON.stringify(Array.from(solKp.secretKey))
+    );
+    expect(solParsed.valid).toBe(true);
+    expect(solParsed.address).toBe(solKp.publicKey.toBase58());
+
+    const solTx = new Transaction({
+      feePayer: solKp.publicKey,
+      recentBlockhash: '11111111111111111111111111111111',
+    }).add(
+      SystemProgram.transfer({
+        fromPubkey: solKp.publicKey,
+        toPubkey: Keypair.generate().publicKey,
+        lamports: 500,
+      })
+    );
+    const signedSol = signSolanaSerializedTransaction(
+      solParsed.secretToken!,
+      0,
+      solTx.serialize({ requireAllSignatures: false }).toString('base64')
+    );
+    expect(Transaction.from(Buffer.from(signedSol, 'base64')).verifySignatures()).toBe(true);
   });
 });

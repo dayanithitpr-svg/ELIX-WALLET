@@ -16,7 +16,6 @@ import {
   ArrowDownLeft,
   CheckCircle2,
   Copy,
-  RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import { getTokenStorageKey, useWallet } from '../state/WalletContext';
@@ -170,11 +169,6 @@ export function HomeDashboardScreen() {
       <PageHeader
         title="ELIX WALLET Dashboard"
         subtitle={`${activeAccount.label} · ${includeTestnets ? 'Mainnets & Testnets' : 'All Mainnets'}`}
-        action={
-          <button type="button" className="btn btn-sm" onClick={handleRefreshAll} disabled={loading}>
-            <RefreshCw size={14} /> {loading ? 'Refreshing...' : 'Refresh'}
-          </button>
-        }
       />
 
       {error && (
@@ -686,9 +680,6 @@ export function PortfolioScreen() {
                 {addTokenOpen ? 'Close Add Token' : '+ Add Token'}
               </button>
             )}
-            <button type="button" className="btn btn-sm" onClick={() => void refresh()} disabled={loading}>
-              <RefreshCw size={14} /> {loading ? 'Refreshing...' : 'Refresh'}
-            </button>
           </div>
         }
       />

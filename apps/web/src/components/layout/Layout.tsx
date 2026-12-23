@@ -176,8 +176,8 @@ export function Header() {
         <button
           type="button"
           className="btn btn-sm"
-          onClick={() => setScreen('settings')}
-          title="Manage accounts in Settings"
+          onClick={() => setScreen('accounts')}
+          title="Switch or manage accounts"
           style={{ borderRadius: 999 }}
         >
           <span

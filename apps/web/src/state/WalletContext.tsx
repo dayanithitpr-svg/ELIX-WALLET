@@ -19,6 +19,7 @@ import {
   deriveAllAddresses,
   encryptVault,
   hashPin,
+  isImportedPrivateKeyToken,
   rotateVaultPin,
   validateWalletPin,
   verifyPin,
@@ -50,6 +51,7 @@ export type ScreenId =
   | 'import-wallet'
   | 'verify-phrase'
   | 'home'
+  | 'accounts'
   | 'portfolio'
   | 'asset-details'
   | 'market'
@@ -70,6 +72,7 @@ interface StoredVaultMetadata {
   encryptedVault: EncryptedVaultBlob;
   pinHashHex: string;
   pinSaltHex: string;
+  walletFingerprint?: string;
   accountCount: number;
   autoLockMinutes: number;
   biometricEnabled: boolean;
@@ -81,6 +84,68 @@ interface StoredVaultMetadata {
   watchlist: string[];
   customTokens?: CustomTokenConfig[];
   hiddenTokens?: string[];
+  accountLabels?: Record<number, string>;
+  pinnedAccountIndices?: number[];
+}
+
+export const ACCOUNT_LABEL_MAX_LENGTH = 32;
+
+export function validateAccountLabel(
+  rawName: string,
+  existingLabels: string[],
+  currentLabel?: string
+): { valid: boolean; trimmed: string; error?: string } {
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    return { valid: false, trimmed: '', error: 'Account name cannot be empty.' };
+  }
+  if (trimmed.length > ACCOUNT_LABEL_MAX_LENGTH) {
+    return {
+      valid: false,
+      trimmed,
+      error: `Account name must be ${ACCOUNT_LABEL_MAX_LENGTH} characters or fewer.`,
+    };
+  }
+  const normalizedTarget = trimmed.toLowerCase();
+  const normalizedCurrent = currentLabel?.trim().toLowerCase();
+  const isDuplicate = existingLabels.some((lbl) => {
+    const norm = lbl.trim().toLowerCase();
+    return norm === normalizedTarget && norm !== normalizedCurrent;
+  });
+  if (isDuplicate) {
+    return {
+      valid: false,
+      trimmed,
+      error: 'Another account already uses this name.',
+    };
+  }
+  return { valid: true, trimmed };
+}
+
+export function partitionAccounts<T extends { accountIndex: number; label: string; evmAddress?: string; bitcoinAddress?: string; bitcoinTestnetAddress?: string; solanaAddress?: string }>(
+  accounts: T[],
+  pinnedIndices: number[],
+  searchQuery = ''
+): { pinned: T[]; all: T[] } {
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = q
+    ? accounts.filter(
+        (acc) =>
+          acc.label.toLowerCase().includes(q) ||
+          `account ${acc.accountIndex + 1}`.includes(q) ||
+          `#${acc.accountIndex + 1}`.includes(q) ||
+          (acc.evmAddress?.toLowerCase().includes(q) ?? false) ||
+          (acc.bitcoinAddress?.toLowerCase().includes(q) ?? false) ||
+          (acc.bitcoinTestnetAddress?.toLowerCase().includes(q) ?? false) ||
+          (acc.solanaAddress?.toLowerCase().includes(q) ?? false)
+      )
+    : accounts;
+
+  const pinnedSet = new Set(pinnedIndices);
+  return {
+    pinned: filtered.filter((acc) => pinnedSet.has(acc.accountIndex)),
+    all: filtered,
+  };
 }
 
 export function getTokenStorageKey(networkId: NetworkId, contractAddress: string): string {
@@ -186,6 +251,7 @@ interface WalletContextValue {
   setIncludeTestnets: (v: boolean) => void;
   hasVault: boolean;
   isUnlocked: boolean;
+  isHdWallet: boolean;
   pendingMnemonic: string | null;
   setPendingMnemonic: (m: string | null) => void;
   activeMnemonic: string | null;
@@ -193,6 +259,17 @@ interface WalletContextValue {
   activeAccountIndex: number;
   setActiveAccountIndex: (idx: number) => void;
   activeAccount: DerivedAccountAddresses | null;
+  pinnedAccountIndices?: number[];
+  renameAccount?: (accountIndex: number, newLabel: string) => { ok: boolean; message: string };
+  togglePinAccount?: (accountIndex: number) => boolean;
+  detectDuplicateWalletImport?: (candidateAddresses: DerivedAccountAddresses) => boolean;
+  saveImportedWalletVault?: (params: {
+    secret: string;
+    pin: string;
+    label?: string;
+    accountCount?: number;
+    replaceExisting?: boolean;
+  }) => Promise<void>;
   autoLockMinutes: number;
   setAutoLockMinutes: (mins: number) => void;
   watchlist: string[];
@@ -265,6 +342,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'import-wallet',
   'verify-phrase',
   'home',
+  'accounts',
   'portfolio',
   'asset-details',
   'market',
@@ -604,10 +682,15 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     };
   }, [activeMnemonic, lastActivityAt, stored?.autoLockMinutes]);
 
-  const deriveAccountList = (mnemonic: string, count: number) => {
+  const deriveAccountList = (
+    mnemonic: string,
+    count: number,
+    labelsMap?: Record<number, string>
+  ) => {
     const list: DerivedAccountAddresses[] = [];
     for (let i = 0; i < count; i++) {
-      list.push(deriveAllAddresses(mnemonic, i, `Account ${i + 1}`));
+      const customLabel = labelsMap?.[i]?.trim();
+      list.push(deriveAllAddresses(mnemonic, i, customLabel || `Account ${i + 1}`));
     }
     return list;
   };
@@ -617,38 +700,86 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     setStored(next);
   };
 
-  const saveNewVault = async (mnemonic: string, pin: string, label = 'Main Wallet') => {
+  const detectDuplicateWalletImport = useCallback(
+    (candidate: DerivedAccountAddresses): boolean => {
+      if (!stored) return false;
+      const candidateFp = computeWalletFingerprint(candidate);
+      if (stored.walletFingerprint && stored.walletFingerprint === candidateFp) {
+        return true;
+      }
+      return accounts.some((acc) => {
+        if (computeWalletFingerprint(acc) === candidateFp) return true;
+        const sameEvm =
+          Boolean(candidate.evmAddress && acc.evmAddress) &&
+          candidate.evmAddress.toLowerCase() === acc.evmAddress.toLowerCase();
+        const sameBtc =
+          Boolean(candidate.bitcoinAddress && acc.bitcoinAddress) &&
+          candidate.bitcoinAddress === acc.bitcoinAddress;
+        const sameBtcTest =
+          Boolean(candidate.bitcoinTestnetAddress && acc.bitcoinTestnetAddress) &&
+          candidate.bitcoinTestnetAddress === acc.bitcoinTestnetAddress;
+        const sameSol =
+          Boolean(candidate.solanaAddress && acc.solanaAddress) &&
+          candidate.solanaAddress === acc.solanaAddress;
+        return sameEvm || sameBtc || sameBtcTest || sameSol;
+      });
+    },
+    [stored, accounts]
+  );
+
+  const saveImportedWalletVault = async (params: {
+    secret: string;
+    pin: string;
+    label?: string;
+    accountCount?: number;
+    replaceExisting?: boolean;
+  }) => {
+    const label = params.label?.trim() || 'Main Wallet';
+    const isPk = isImportedPrivateKeyToken(params.secret);
+    const requestedCount = isPk
+      ? 1
+      : Math.max(1, Math.min(5, Math.floor(params.accountCount ?? 1)));
+    const derived = deriveAccountList(params.secret, requestedCount);
+    const primary = derived[0]!;
+    if (stored && detectDuplicateWalletImport(primary)) {
+      throw new Error('This wallet is already imported on this device.');
+    }
+    if (stored && !params.replaceExisting) {
+      throw new Error('Confirm replacing your existing local wallet before importing.');
+    }
+
+    const fp = computeWalletFingerprint(primary);
     const encryptedVault = encryptVault(
       {
         version: 1,
-        mnemonic,
+        mnemonic: params.secret,
         walletLabel: label,
-        accountCount: 1,
+        accountCount: requestedCount,
         createdAt: new Date().toISOString(),
       },
-      pin
+      params.pin
     );
-    const { hashHex, saltHex } = hashPin(pin);
+    const { hashHex, saltHex } = hashPin(params.pin);
+    clearAllRegisteredCaches();
     const nextStored: StoredVaultMetadata = {
       encryptedVault,
       pinHashHex: hashHex,
       pinSaltHex: saltHex,
-      accountCount: 1,
-      autoLockMinutes: 5,
+      walletFingerprint: fp,
+      accountCount: requestedCount,
+      autoLockMinutes: stored?.autoLockMinutes ?? 5,
       biometricEnabled: false,
-      watchlist: ['bitcoin', 'ethereum', 'solana'],
+      watchlist: stored?.watchlist ?? ['bitcoin', 'ethereum', 'solana'],
     };
     persistStored(nextStored);
 
-    const derived = deriveAccountList(mnemonic, 1);
     setAccounts(derived);
     setActiveAccountIndex(0);
-    setActiveMnemonic(mnemonic);
+    setActiveMnemonic(params.secret);
     setPendingMnemonic(null);
     setLastActivityAt(Date.now());
 
     // Register ONLY public address metadata with backend (never mnemonic/keys)
-    const fp = computeWalletFingerprint(derived[0]!);
     apiClient
       .registerWalletMetadata({
         walletFingerprint: fp,
@@ -662,6 +793,16 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         })),
       })
       .catch(() => undefined);
+  };
+
+  const saveNewVault = async (mnemonic: string, pin: string, label = 'Main Wallet') => {
+    await saveImportedWalletVault({
+      secret: mnemonic,
+      pin,
+      label,
+      accountCount: 1,
+      replaceExisting: true,
+    });
   };
 
   const loginAccount = async (email: string, password: string): Promise<AuthUser> => {
@@ -754,7 +895,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
 
     try {
       const payload = decryptVault(stored.encryptedVault, pin);
-      const derived = deriveAccountList(payload.mnemonic, stored.accountCount || 1);
+      const derived = deriveAccountList(payload.mnemonic, stored.accountCount || 1, stored.accountLabels);
       if (stored.pinFailedAttempts || stored.pinCooldownUntil) {
         persistStored({
           ...stored,
@@ -865,7 +1006,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     if (res.prfSecretHex && prfBlob) {
       try {
         const payload = decryptVault(prfBlob, res.prfSecretHex);
-        const derived = deriveAccountList(payload.mnemonic, stored?.accountCount || 1);
+        const derived = deriveAccountList(payload.mnemonic, stored?.accountCount || 1, stored?.accountLabels);
         if (stored) {
           persistStored({
             ...stored,
@@ -1009,12 +1150,65 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   }, [setScreen]);
 
   const addDerivedAccount = () => {
-    if (!activeMnemonic || !stored) return;
+    if (!activeMnemonic || !stored || isImportedPrivateKeyToken(activeMnemonic)) return;
     const nextCount = (stored.accountCount || 1) + 1;
-    const nextList = deriveAccountList(activeMnemonic, nextCount);
+    const nextList = deriveAccountList(activeMnemonic, nextCount, stored.accountLabels);
     setAccounts(nextList);
     setActiveAccountIndex(nextCount - 1);
     persistStored({ ...stored, accountCount: nextCount });
+  };
+
+  const pinnedAccountIndices = useMemo(
+    () =>
+      (stored?.pinnedAccountIndices ?? []).filter(
+        (idx) => Number.isInteger(idx) && idx >= 0 && idx < (stored?.accountCount ?? accounts.length)
+      ),
+    [stored?.pinnedAccountIndices, stored?.accountCount, accounts.length]
+  );
+
+  const renameAccount = (
+    accountIndex: number,
+    newLabel: string
+  ): { ok: boolean; message: string } => {
+    if (!stored || !activeMnemonic) {
+      return { ok: false, message: 'Unlock your wallet before renaming accounts.' };
+    }
+    const target = accounts.find((a) => a.accountIndex === accountIndex);
+    if (!target) {
+      return { ok: false, message: 'Selected account was not found.' };
+    }
+    const validation = validateAccountLabel(
+      newLabel,
+      accounts.map((a) => a.label),
+      target.label
+    );
+    if (!validation.valid) {
+      return { ok: false, message: validation.error ?? 'Invalid account name.' };
+    }
+    const nextLabels = {
+      ...(stored.accountLabels ?? {}),
+      [accountIndex]: validation.trimmed,
+    };
+    persistStored({ ...stored, accountLabels: nextLabels });
+    setAccounts((curr) =>
+      curr.map((acc) =>
+        acc.accountIndex === accountIndex ? { ...acc, label: validation.trimmed } : acc
+      )
+    );
+    return { ok: true, message: `Renamed account to ${validation.trimmed}.` };
+  };
+
+  const togglePinAccount = (accountIndex: number): boolean => {
+    if (!stored) return false;
+    const current = new Set(stored.pinnedAccountIndices ?? []);
+    if (current.has(accountIndex)) {
+      current.delete(accountIndex);
+    } else {
+      current.add(accountIndex);
+    }
+    const nextPinned = Array.from(current).sort((a, b) => a - b);
+    persistStored({ ...stored, pinnedAccountIndices: nextPinned });
+    return current.has(accountIndex);
   };
 
   const setAutoLockMinutes = (mins: number) => {
@@ -1135,6 +1329,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       setIncludeTestnets,
       hasVault: Boolean(stored),
       isUnlocked: Boolean(activeMnemonic),
+      isHdWallet: Boolean(activeMnemonic && !isImportedPrivateKeyToken(activeMnemonic)),
       pendingMnemonic,
       setPendingMnemonic,
       activeMnemonic,
@@ -1142,6 +1337,11 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       activeAccountIndex,
       setActiveAccountIndex,
       activeAccount,
+      pinnedAccountIndices,
+      renameAccount,
+      togglePinAccount,
+      detectDuplicateWalletImport,
+      saveImportedWalletVault,
       autoLockMinutes: stored?.autoLockMinutes ?? 5,
       setAutoLockMinutes,
       watchlist: stored?.watchlist ?? ['bitcoin', 'ethereum', 'solana'],
@@ -1199,6 +1399,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       accounts,
       activeAccountIndex,
       activeAccount,
+      pinnedAccountIndices,
       customTokens,
       hiddenTokens,
       authUser,

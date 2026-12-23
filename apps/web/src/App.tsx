@@ -53,6 +53,9 @@ const SendScreen = lazy(() =>
 const SettingsScreen = lazy(() =>
   import('./screens/TransferAdminScreens').then((m) => ({ default: m.SettingsScreen }))
 );
+const AccountsScreen = lazy(() =>
+  import('./screens/AccountsScreen').then((m) => ({ default: m.AccountsScreen }))
+);
 const TransactionHistoryScreen = lazy(() =>
   import('./screens/TransferAdminScreens').then((m) => ({ default: m.TransactionHistoryScreen }))
 );
@@ -124,6 +127,8 @@ function RouterView() {
         return <PlatformRevenueScreen />;
       case 'settings':
         return <SettingsScreen />;
+      case 'accounts':
+        return <AccountsScreen />;
       default:
         return <HomeDashboardScreen />;
     }

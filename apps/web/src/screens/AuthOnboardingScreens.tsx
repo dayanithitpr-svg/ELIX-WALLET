@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   createVerificationChallenge,
+  deriveAllAddresses,
   generateMnemonicPhrase,
+  parseAndValidatePrivateKey,
   validateMnemonicPhrase,
   validateWalletPin,
   verifyChallengeAnswers,
+  type SupportedPrivateKeyFamily,
 } from '@wallet/core';
 import {
   AlertTriangle,
@@ -813,28 +816,115 @@ export function VerifyPhraseScreen() {
 }
 
 export function ImportWalletScreen() {
-  const { saveNewVault, setScreen } = useWallet();
+  const wallet = useWallet();
+  const { hasVault, isUnlocked, saveNewVault, saveImportedWalletVault, detectDuplicateWalletImport, setScreen, goBack } = wallet;
+  const [importMode, setImportMode] = useState<'mnemonic' | 'private-key'>('mnemonic');
   const [phrase, setPhrase] = useState('');
+  const [accountCount, setAccountCount] = useState<number>(1);
+  const [pkFamily, setPkFamily] = useState<SupportedPrivateKeyFamily>('evm');
+  const [privateKeyInput, setPrivateKeyInput] = useState('');
   const [pin, setPin] = useState('');
   const [label, setLabel] = useState('Imported Wallet');
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const previewResult = useMemo(() => {
+    if (importMode === 'mnemonic') {
+      const normalized = phrase.trim().toLowerCase().replace(/\s+/g, ' ');
+      if (!normalized || !validateMnemonicPhrase(normalized)) {
+        return null;
+      }
+      try {
+        const derived = deriveAllAddresses(normalized, 0, label.trim() || 'Imported Wallet');
+        return {
+          kind: 'mnemonic' as const,
+          secret: normalized,
+          account: derived,
+          note: `BIP-39 HD Wallet · ${accountCount} ${accountCount === 1 ? 'account' : 'accounts'}`,
+        };
+      } catch {
+        return null;
+      }
+    }
+
+    if (!privateKeyInput.trim()) return null;
+    const pkRes = parseAndValidatePrivateKey(pkFamily, privateKeyInput);
+    if (!pkRes.valid || !pkRes.secretToken) {
+      return { kind: 'private-key-error' as const, error: pkRes.error ?? 'Invalid private key format.' };
+    }
+    try {
+      const derived = deriveAllAddresses(pkRes.secretToken, 0, label.trim() || 'Imported Wallet');
+      return {
+        kind: 'private-key' as const,
+        secret: pkRes.secretToken,
+        account: derived,
+        note: pkRes.derivationNote ?? 'Imported Private Key',
+      };
+    } catch {
+      return { kind: 'private-key-error' as const, error: 'Unable to derive address from private key.' };
+    }
+  }, [importMode, phrase, accountCount, pkFamily, privateKeyInput, label]);
+
+  const isDuplicateWallet = useMemo(() => {
+    if (!previewResult || previewResult.kind === 'private-key-error') return false;
+    return detectDuplicateWalletImport ? detectDuplicateWalletImport(previewResult.account) : false;
+  }, [previewResult, detectDuplicateWalletImport]);
 
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    if (!validateMnemonicPhrase(phrase)) {
-      setError('Invalid recovery phrase. Check word spelling and order.');
+
+    if (importMode === 'mnemonic') {
+      if (!validateMnemonicPhrase(phrase)) {
+        setError('Invalid recovery phrase. Check word spelling and order.');
+        return;
+      }
+    } else if (!previewResult || previewResult.kind !== 'private-key') {
+      setError(
+        previewResult?.kind === 'private-key-error'
+          ? previewResult.error
+          : 'Enter a valid private key for the selected network format.'
+      );
       return;
     }
+
+    if (!previewResult || previewResult.kind === 'private-key-error') {
+      setError('Unable to validate wallet credentials.');
+      return;
+    }
+    if (isDuplicateWallet) {
+      setError('This wallet is already imported on this device.');
+      return;
+    }
+    if (hasVault && !confirmOverwrite) {
+      setError('Confirm replacing your existing local wallet before importing.');
+      return;
+    }
+
     const pinCheck = validateWalletPin(pin);
     if (!pinCheck.valid) {
       setError(pinCheck.reason ?? 'Wallet PIN must be 6 to 12 numeric digits.');
       return;
     }
+
     setSaving(true);
     try {
-      await saveNewVault(phrase.trim().toLowerCase().replace(/\s+/g, ' '), pin, label.trim() || 'Imported Wallet');
+      const cleanLabel = label.trim() || 'Imported Wallet';
+      if (saveImportedWalletVault) {
+        await saveImportedWalletVault({
+          secret: previewResult.secret,
+          pin,
+          label: cleanLabel,
+          accountCount: importMode === 'mnemonic' ? accountCount : 1,
+          replaceExisting: !hasVault || confirmOverwrite,
+        });
+      } else if (importMode === 'mnemonic') {
+        await saveNewVault(previewResult.secret, pin, cleanLabel);
+      }
+      setPhrase('');
+      setPrivateKeyInput('');
+      setPin('');
       setScreen('home');
     } catch (err) {
       setError(formatUserError(err, 'Unable to import wallet.'));
@@ -848,9 +938,40 @@ export function ImportWalletScreen() {
       <form className="auth-card auth-card-wide" onSubmit={handleImport}>
         <AuthHeader
           title="Import Existing Wallet"
-          subtitle="Your 12 or 24-word recovery phrase stays strictly on this device."
-          onBack={() => setScreen('onboarding')}
+          subtitle="Recovery phrases and private keys stay strictly encrypted on this device and are never sent to servers."
+          onBack={() =>
+            hasVault && isUnlocked
+              ? goBack
+                ? goBack('settings')
+                : setScreen('settings')
+              : setScreen('onboarding')
+          }
         />
+
+        <div style={{ display: 'flex', gap: 8, marginBottom: 14 }} role="group" aria-label="Import Method">
+          <button
+            type="button"
+            className={`btn btn-sm ${importMode === 'mnemonic' ? 'btn-primary' : ''}`}
+            aria-pressed={importMode === 'mnemonic'}
+            onClick={() => {
+              setImportMode('mnemonic');
+              setError(null);
+            }}
+          >
+            Recovery Phrase (BIP-39)
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${importMode === 'private-key' ? 'btn-primary' : ''}`}
+            aria-pressed={importMode === 'private-key'}
+            onClick={() => {
+              setImportMode('private-key');
+              setError(null);
+            }}
+          >
+            Private Key
+          </button>
+        </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <FormField label="Wallet Label" htmlFor="import-label">
@@ -861,16 +982,137 @@ export function ImportWalletScreen() {
               onChange={(e) => setLabel(e.target.value)}
             />
           </FormField>
-          <FormField label="Recovery Phrase (12 or 24 words)" htmlFor="import-phrase">
-            <textarea
-              id="import-phrase"
-              className="textarea mono"
-              rows={3}
-              placeholder="word1 word2 word3 ..."
-              value={phrase}
-              onChange={(e) => setPhrase(e.target.value)}
-            />
-          </FormField>
+
+          {importMode === 'mnemonic' ? (
+            <>
+              <FormField label="Recovery Phrase (12 or 24 words)" htmlFor="import-phrase">
+                <textarea
+                  id="import-phrase"
+                  className="textarea mono"
+                  rows={3}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="word1 word2 word3 ..."
+                  value={phrase}
+                  onChange={(e) => {
+                    setPhrase(e.target.value);
+                    setError(null);
+                  }}
+                />
+              </FormField>
+
+              <FormField label="Initial Derived Accounts" htmlFor="import-account-count">
+                <select
+                  id="import-account-count"
+                  className="select"
+                  value={accountCount}
+                  onChange={(e) => setAccountCount(Number(e.target.value))}
+                >
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <option key={n} value={n}>
+                      {n} {n === 1 ? 'account (standard m/.../0)' : `accounts (#1 to #${n})`}
+                    </option>
+                  ))}
+                </select>
+              </FormField>
+            </>
+          ) : (
+            <>
+              <FormField label="Network & Key Format" htmlFor="import-pk-family">
+                <select
+                  id="import-pk-family"
+                  className="select"
+                  value={pkFamily}
+                  onChange={(e) => {
+                    setPkFamily(e.target.value as SupportedPrivateKeyFamily);
+                    setError(null);
+                  }}
+                >
+                  <option value="evm">EVM Networks (Ethereum, BNB, Polygon, Arbitrum, Optimism, Avalanche, Sepolia · 64-hex / 0x)</option>
+                  <option value="bitcoin">Bitcoin Mainnet (WIF 5/K/L or 64-hex · Native SegWit)</option>
+                  <option value="bitcoin-testnet">Bitcoin Testnet (WIF c/9 or 64-hex · Native SegWit)</option>
+                  <option value="solana">Solana Mainnet &amp; Devnet (Base58 or JSON byte key)</option>
+                </select>
+              </FormField>
+
+              <FormField
+                label="Private Key"
+                htmlFor="import-private-key"
+                error={previewResult?.kind === 'private-key-error' ? previewResult.error : null}
+              >
+                <input
+                  id="import-private-key"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="input mono"
+                  placeholder="Enter private key (never transmitted off-device)"
+                  value={privateKeyInput}
+                  onChange={(e) => {
+                    setPrivateKeyInput(e.target.value);
+                    setError(null);
+                  }}
+                />
+              </FormField>
+            </>
+          )}
+
+          {previewResult && previewResult.kind !== 'private-key-error' && (
+            <div className="card-subtle" style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <strong>Derived Address Verification ({previewResult.note})</strong>
+              {previewResult.account.evmAddress && (
+                <div>
+                  EVM: <span className="mono">{previewResult.account.evmAddress}</span>
+                </div>
+              )}
+              {previewResult.account.bitcoinAddress && (
+                <div>
+                  Bitcoin Mainnet: <span className="mono">{previewResult.account.bitcoinAddress}</span>
+                </div>
+              )}
+              {previewResult.account.bitcoinTestnetAddress && (
+                <div>
+                  Bitcoin Testnet: <span className="mono">{previewResult.account.bitcoinTestnetAddress}</span>
+                </div>
+              )}
+              {previewResult.account.solanaAddress && (
+                <div>
+                  Solana: <span className="mono">{previewResult.account.solanaAddress}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {isDuplicateWallet && (
+            <StatusBadge tone="warn">
+              This wallet is already imported on this device.
+            </StatusBadge>
+          )}
+
+          {hasVault && !isDuplicateWallet && (
+            <label
+              htmlFor="import-confirm-overwrite"
+              className="card-subtle"
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                id="import-confirm-overwrite"
+                type="checkbox"
+                checked={confirmOverwrite}
+                onChange={(e) => setConfirmOverwrite(e.target.checked)}
+              />
+              <span>
+                An encrypted wallet already exists on this device. I confirm I have backed up its recovery phrase and want to replace it with this imported wallet.
+              </span>
+            </label>
+          )}
+
           <PinInput
             id="import-pin"
             label="Set 6–12 Digit Device PIN"
@@ -888,8 +1130,18 @@ export function ImportWalletScreen() {
         )}
 
         <div style={{ marginTop: 18 }}>
-          <button type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? 'Restoring...' : 'Restore & Encrypt Wallet'}
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={
+              saving ||
+              isDuplicateWallet ||
+              (hasVault && !confirmOverwrite) ||
+              !previewResult ||
+              previewResult.kind === 'private-key-error'
+            }
+          >
+            {saving ? 'Encrypting & Importing...' : 'Confirm & Import Wallet'}
           </button>
         </div>
       </form>

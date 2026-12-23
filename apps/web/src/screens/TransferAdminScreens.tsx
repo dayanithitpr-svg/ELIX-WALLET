@@ -34,6 +34,7 @@ import {
   ExternalLink,
   Fingerprint,
   Lock,
+  QrCode,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -70,7 +71,51 @@ import { StatusBadge } from '../components/ui/StatusBadge';
 import { FormField, NetworkSelector } from '../components/ui/FormField';
 import { EmptyState, ErrorState, LoadingState } from '../components/ui/States';
 import { ConfirmationDialog } from '../components/ui/ConfirmationDialog';
+import { QrScannerModal } from '../components/ui/QrScannerModal';
 import { ResponsiveTable, type ResponsiveColumn } from '../components/ui/ResponsiveTable';
+
+export function computeSendSafetyState(params: {
+  isTestnet: boolean;
+  networkSupported: boolean;
+  hasFromAddress: boolean;
+  mainnetAllowed: boolean | null;
+  balanceStatus?: string;
+  hasNativeBalance: boolean;
+}): {
+  isUnsupportedNetwork: boolean;
+  isNetworkUnavailable: boolean;
+  mainnetSendBlocked: boolean;
+  warningMessage: string | null;
+} {
+  const isUnsupportedNetwork = !params.networkSupported;
+  const isNetworkUnavailable = Boolean(
+    isUnsupportedNetwork ||
+      !params.hasFromAddress ||
+      params.balanceStatus === 'api_not_configured' ||
+      params.balanceStatus === 'data_unavailable' ||
+      (params.balanceStatus === 'error' && !params.hasNativeBalance)
+  );
+  const mainnetSendBlocked = Boolean(
+    !isUnsupportedNetwork &&
+      !params.isTestnet &&
+      params.mainnetAllowed === false &&
+      !isNetworkUnavailable
+  );
+
+  let warningMessage: string | null = null;
+  if (isUnsupportedNetwork || isNetworkUnavailable) {
+    warningMessage = null;
+  } else if (mainnetSendBlocked) {
+    warningMessage = 'Mainnet transactions are currently disabled in safety mode.';
+  }
+
+  return {
+    isUnsupportedNetwork,
+    isNetworkUnavailable,
+    mainnetSendBlocked,
+    warningMessage,
+  };
+}
 
 export function SendScreen() {
   const wallet = useWallet();
@@ -112,11 +157,17 @@ export function SendScreen() {
   const [verifying, setVerifying] = useState(false);
   const [sending, setSending] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
 
   const net = SUPPORTED_NETWORKS[networkId];
   const envBadgeLabel = getNetworkEnvironmentLabel(networkId);
   const fromAddress = getAddressForNetwork(activeAccount, networkId);
-  const mainnetSendBlocked = !net.isTestnet && mainnetAllowed === false;
+
+  useEffect(() => {
+    if (!SUPPORTED_NETWORKS[selectedNetworkId]) return;
+    setEnvFilter(SUPPORTED_NETWORKS[selectedNetworkId].isTestnet ? 'testnet' : 'mainnet');
+    setNetworkId(selectedNetworkId);
+  }, [selectedNetworkId]);
 
   useEffect(() => {
     let active = true;
@@ -168,6 +219,19 @@ export function SendScreen() {
     error: balanceError,
     refresh: refreshBalance,
   } = useNetworkBalances(networkId, fromAddress);
+
+  const safetyState = computeSendSafetyState({
+    isTestnet: Boolean(net?.isTestnet),
+    networkSupported: Boolean(net),
+    hasFromAddress: !activeAccount || Boolean(fromAddress),
+    mainnetAllowed,
+    balanceStatus: balanceResult?.status,
+    hasNativeBalance: Boolean(balanceResult?.nativeBalance),
+  });
+  const isUnsupportedNetwork = safetyState.isUnsupportedNetwork;
+  const isAddressUnavailableOnNetwork = Boolean(activeAccount && !fromAddress);
+  const isNetworkUnavailable = safetyState.isNetworkUnavailable;
+  const mainnetSendBlocked = safetyState.mainnetSendBlocked;
 
   const tokenOptions = useMemo<TokenBalance[]>(() => {
     const nativeFallback: TokenBalance = balanceResult?.nativeBalance ?? {
@@ -565,11 +629,6 @@ export function SendScreen() {
         subtitle="Verify the recipient and review available balances and network fees before signing."
         onBack={() => (goBack ? goBack('home') : setScreen('home'))}
         backLabel="Back"
-        action={
-          <button type="button" className="btn btn-sm" onClick={() => void refreshBalance()} disabled={balanceLoading}>
-            <RefreshCw size={14} /> {balanceLoading ? 'Refreshing...' : 'Refresh Balance'}
-          </button>
-        }
       />
 
       <div className="card" style={{ maxWidth: 660 }}>
@@ -605,9 +664,17 @@ export function SendScreen() {
             onChange={handleSelectNetwork}
           />
 
-          {mainnetSendBlocked && (
+          {isNetworkUnavailable && !balanceLoading && (
             <StatusBadge tone="warn">
-              Mainnet broadcasting is disabled in safety mode (ENABLE_MAINNET_TRANSACTIONS=false). Select Testnet to perform test transfers.
+              {isAddressUnavailableOnNetwork
+                ? `Your active imported wallet does not support ${net?.name ?? networkId}. Import or switch to a compatible wallet.`
+                : `${net?.name ?? networkId} is currently unavailable or unsupported for transfers.`}
+            </StatusBadge>
+          )}
+
+          {safetyState.warningMessage && (
+            <StatusBadge tone="warn">
+              {safetyState.warningMessage}
             </StatusBadge>
           )}
 
@@ -689,6 +756,13 @@ export function SendScreen() {
             </FormField>
           )}
 
+          {!isNativeToken && selectedToken.contractAddress && (
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: -8 }}>
+              Contract / Mint:{' '}
+              <span className="mono">{selectedToken.contractAddress}</span>
+            </div>
+          )}
+
           {unsupportedTokenSend && (
             <StatusBadge tone="warn">
               SPL token transfers are not yet supported in Send; select native {net.nativeSymbol} or an EVM token.
@@ -701,17 +775,41 @@ export function SendScreen() {
             hint={`Expected format: ${getExpectedAddressFormatHint(networkId)}`}
             error={clientAddrValidation && !clientAddrValidation.valid ? clientAddrValidation.reason : null}
           >
-            <input
-              id="send-to"
-              className="input mono"
-              placeholder={getExpectedAddressFormatHint(networkId)}
-              value={toAddress}
-              onChange={(e) => {
-                setToAddress(e.target.value);
-                setAddrCheck(null);
-              }}
-            />
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                id="send-to"
+                className="input mono"
+                style={{ flex: 1 }}
+                placeholder={getExpectedAddressFormatHint(networkId)}
+                value={toAddress}
+                onChange={(e) => {
+                  setToAddress(e.target.value);
+                  setAddrCheck(null);
+                }}
+              />
+              <button
+                type="button"
+                className="btn"
+                aria-label="Scan recipient QR code"
+                onClick={() => setQrScannerOpen(true)}
+                style={{ flexShrink: 0 }}
+              >
+                <QrCode size={16} /> Scan
+              </button>
+            </div>
           </FormField>
+
+          <QrScannerModal
+            open={qrScannerOpen}
+            networkId={networkId}
+            onScanSuccess={(scannedAddress) => {
+              setToAddress(scannedAddress);
+              setAddrCheck(null);
+              setStatusMsg(null);
+              setQrScannerOpen(false);
+            }}
+            onClose={() => setQrScannerOpen(false)}
+          />
 
           <div>
             <div
@@ -799,6 +897,7 @@ export function SendScreen() {
               disabled={
                 sending ||
                 mainnetSendBlocked ||
+                isNetworkUnavailable ||
                 !toAddress ||
                 !amount ||
                 !amountValidation.valid ||
@@ -1836,11 +1935,6 @@ export function TransactionHistoryScreen() {
         }
         onBack={() => (goBack ? goBack('home') : setScreen('home'))}
         backLabel="Back"
-        action={
-          <button type="button" className="btn btn-sm" onClick={() => void refresh(true)} disabled={loading}>
-            <RefreshCw size={14} /> {loading ? 'Refreshing...' : 'Refresh'}
-          </button>
-        }
       />
 
       <div
@@ -2137,11 +2231,6 @@ export function NetworkManagementScreen() {
         subtitle="Select your active blockchain network and monitor real-time availability."
         onBack={() => (goBack ? goBack('home') : setScreen('home'))}
         backLabel="Back"
-        action={
-          <button type="button" className="btn btn-sm" onClick={() => void refresh(true)} disabled={loading}>
-            <RefreshCw size={14} /> {loading ? 'Checking...' : 'Refresh Status'}
-          </button>
-        }
       />
 
       {error && (
@@ -2314,6 +2403,7 @@ export function SettingsScreen() {
     activeAccountIndex,
     setActiveAccountIndex,
     addDerivedAccount,
+    isHdWallet,
     autoLockMinutes,
     setAutoLockMinutes,
     exportEncryptedBackup,
@@ -2450,7 +2540,12 @@ export function SettingsScreen() {
 
       <div className="grid-2">
         <div className="card">
-          <h2 style={{ margin: '0 0 12px', fontSize: 17 }}>Accounts</h2>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+            <h2 style={{ margin: 0, fontSize: 17 }}>Accounts</h2>
+            <button type="button" className="btn btn-sm" onClick={() => setScreen('accounts')}>
+              Manage Accounts
+            </button>
+          </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 14 }}>
             {accounts.map((acc) => (
               <button
@@ -2462,14 +2557,21 @@ export function SettingsScreen() {
               >
                 <span>{acc.label}</span>
                 <span className="mono" style={{ fontSize: 12 }}>
-                  {truncateAddress(acc.evmAddress)}
+                  {truncateAddress(
+                    acc.evmAddress ||
+                      acc.bitcoinAddress ||
+                      acc.bitcoinTestnetAddress ||
+                      acc.solanaAddress
+                  )}
                 </span>
               </button>
             ))}
           </div>
-          <button type="button" className="btn" onClick={addDerivedAccount}>
-            + Add Account
-          </button>
+          {isHdWallet !== false && (
+            <button type="button" className="btn" onClick={addDerivedAccount}>
+              + Add Account
+            </button>
+          )}
         </div>
 
         <div className="card">
@@ -2525,153 +2627,25 @@ export function SettingsScreen() {
         </div>
 
         <div className="card">
-          <h2 style={{ margin: '0 0 12px', fontSize: 17, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Fingerprint size={18} color="var(--accent)" /> Per-Device Biometrics (WebAuthn)
-          </h2>
+          <h2 style={{ margin: '0 0 8px', fontSize: 17 }}>Import Wallet</h2>
           <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--text-secondary)' }}>
-            Uses your current device&apos;s security method (Windows Hello, Face ID, Touch ID, Android biometrics, or passkey). Enrollment is bound per device.
+            Import an existing wallet using a 12/24-word BIP-39 recovery phrase or a supported EVM, Bitcoin, or Solana private key. Secrets stay encrypted locally.
           </p>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                Current Device ({bioSupport?.deviceLabel ?? 'Checking'})
-              </span>
-              <StatusBadge tone={bioSupport?.supported && bioSupport.platformAvailable ? 'ok' : 'neutral'}>
-                {!bioSupport
-                  ? 'Checking'
-                  : bioSupport.supported && bioSupport.platformAvailable
-                    ? 'Authenticator Available'
-                    : 'Not available'}
-              </StatusBadge>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>This Device Status</span>
-              <StatusBadge tone={biometricEnabled ? 'ok' : 'neutral'}>
-                {biometricEnabled
-                  ? biometricPrfUnlockAvailable
-                    ? 'Enrolled (Hardware Key)'
-                    : 'Enrolled (PIN Required for Vault)'
-                  : 'Not enrolled on this device'}
-              </StatusBadge>
-            </div>
-
-            {biometricCredentials && biometricCredentials.length > 0 && (
-              <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
-                <strong>Registered Devices ({biometricCredentials.length})</strong>
-                {biometricCredentials.map((cred) => {
-                  const isCurrent = cred.deviceId === currentDeviceId;
-                  return (
-                    <div
-                      key={cred.credentialIdBase64Url}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 8,
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <span>
-                        {cred.deviceLabel} {isCurrent ? '(This Device)' : '(Other Device)'}
-                      </span>
-                      <span style={{ color: 'var(--text-muted)' }}>
-                        {formatDateTimeShort(cred.enrolledAt)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <PinInput
-              id="bio-confirm-pin"
-              label="Confirm 6–12 Digit PIN to Enable or Disable"
-              value={bioConfirmPin}
-              onChange={(next) => {
-                setBioStatusMsg(null);
-                setBioConfirmPin(next);
-              }}
-            />
-
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => setScreen('import-wallet')}>
+              Import Wallet
+            </button>
+            {authUser && (
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
-                disabled={
-                  bioBusy ||
-                  !bioSupport?.supported ||
-                  !bioSupport.platformAvailable ||
-                  bioConfirmPin.length < PIN_MIN_LENGTH
-                }
-                onClick={handleEnrollBiometrics}
+                className="btn btn-sm"
+                disabled={authLoading}
+                onClick={() => logoutAccount()}
               >
-                {bioBusy
-                  ? 'Setting up...'
-                  : biometricEnabled
-                    ? 'Re-enroll Biometrics on This Device'
-                    : 'Enable Biometrics on This Device'}
+                {authLoading ? 'Signing out...' : `Sign Out (${authUser.email})`}
               </button>
-              {biometricEnabled && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={bioConfirmPin.length < PIN_MIN_LENGTH}
-                  onClick={() => handleDisableBiometrics(currentDeviceId)}
-                >
-                  Disable on This Device
-                </button>
-              )}
-            </div>
-
-            {bioStatusMsg && <StatusBadge tone={bioStatusMsg.tone}>{bioStatusMsg.message}</StatusBadge>}
+            )}
           </div>
-        </div>
-
-        <div className="card">
-          <h2 style={{ margin: '0 0 12px', fontSize: 17 }}>Change Wallet PIN (6–12 Digits)</h2>
-          <form onSubmit={handleChangePin} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <PinInput
-              id="settings-current-pin"
-              label="Current PIN"
-              value={currentPinInput}
-              onChange={setCurrentPinInput}
-            />
-            <PinInput
-              id="settings-new-pin"
-              label="New PIN (6–12 digits)"
-              value={newPinInput}
-              onChange={setNewPinInput}
-            />
-            <PinInput
-              id="settings-confirm-new-pin"
-              label="Confirm New PIN"
-              value={confirmNewPinInput}
-              onChange={setConfirmNewPinInput}
-            />
-            {pinChangeMsg && <StatusBadge tone={pinChangeMsg.tone}>{pinChangeMsg.message}</StatusBadge>}
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={
-                currentPinInput.length < PIN_MIN_LENGTH ||
-                newPinInput.length < PIN_MIN_LENGTH ||
-                confirmNewPinInput.length < PIN_MIN_LENGTH
-              }
-            >
-              Update PIN &amp; Re-Encrypt Vault
-            </button>
-          </form>
-        </div>
-
-        <div className="card">
-          <h2 style={{ margin: '0 0 6px', fontSize: 17 }}>Security — Change Password</h2>
-          <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--text-secondary)' }}>
-            Update your ELIX account login password or recover access via email verification.
-          </p>
-          <AccountPasswordPanel
-            authEmail={authUser?.email ?? null}
-            isSignedInEmailAccount={Boolean(authUser && authUser.provider === 'email')}
-          />
         </div>
 
         <div className="card">
@@ -2693,37 +2667,168 @@ export function SettingsScreen() {
           </div>
         </div>
 
-        <div className="card">
-          <h2 style={{ margin: '0 0 12px', fontSize: 17 }}>ELIX Account</h2>
-          {authUser ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <StatusBadge tone="ok">Signed in as {authUser.email}</StatusBadge>
-              <div>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={authLoading}
-                  onClick={() => logoutAccount()}
-                >
-                  {authLoading ? 'Signing out...' : 'Sign Out'}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-                Sign in or create an optional account to sync preferences and price alerts.
+        <div className="card" id="settings-security-section" style={{ gridColumn: '1 / -1' }}>
+          <h2 style={{ margin: '0 0 4px', fontSize: 18 }}>Security</h2>
+          <p style={{ margin: '0 0 16px', fontSize: 13, color: 'var(--text-secondary)' }}>
+            Manage your ELIX account login password, local AES-256-GCM vault PIN, and per-device biometrics. Your application password and your device wallet PIN are completely separate credentials.
+          </p>
+
+          <div className="grid-2" style={{ gap: 16 }}>
+            <div className="card-subtle" style={{ padding: 14 }}>
+              <h3 style={{ margin: '0 0 6px', fontSize: 16 }}>Security — Change Password</h3>
+              <p style={{ margin: '0 0 12px', fontSize: 12, color: 'var(--text-secondary)' }}>
+                Updates your ELIX email account sign-in password only. Does not modify your device wallet PIN or seed phrase.
               </p>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => setScreen('login')}>
-                  Sign In
-                </button>
-                <button type="button" className="btn btn-sm" onClick={() => setScreen('register')}>
-                  Create Account
-                </button>
+              <AccountPasswordPanel
+                authEmail={authUser?.email ?? null}
+                isSignedInEmailAccount={Boolean(authUser && authUser.provider === 'email')}
+              />
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div className="card-subtle" style={{ padding: 14 }}>
+                <h3 style={{ margin: '0 0 6px', fontSize: 16 }}>Change Wallet PIN (6–12 Digits)</h3>
+                <p style={{ margin: '0 0 12px', fontSize: 12, color: 'var(--text-secondary)' }}>
+                  Re-encrypts your local device vault using AES-256-GCM + PBKDF2-SHA256. Separate from your ELIX account password.
+                </p>
+                <form onSubmit={handleChangePin} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <PinInput
+                    id="settings-current-pin"
+                    label="Current PIN"
+                    value={currentPinInput}
+                    onChange={setCurrentPinInput}
+                  />
+                  <PinInput
+                    id="settings-new-pin"
+                    label="New PIN (6–12 digits)"
+                    value={newPinInput}
+                    onChange={setNewPinInput}
+                  />
+                  <PinInput
+                    id="settings-confirm-new-pin"
+                    label="Confirm New PIN"
+                    value={confirmNewPinInput}
+                    onChange={setConfirmNewPinInput}
+                  />
+                  {pinChangeMsg && <StatusBadge tone={pinChangeMsg.tone}>{pinChangeMsg.message}</StatusBadge>}
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={
+                      currentPinInput.length < PIN_MIN_LENGTH ||
+                      newPinInput.length < PIN_MIN_LENGTH ||
+                      confirmNewPinInput.length < PIN_MIN_LENGTH
+                    }
+                  >
+                    Update PIN &amp; Re-Encrypt Vault
+                  </button>
+                </form>
+              </div>
+
+              <div className="card-subtle" style={{ padding: 14 }}>
+                <h3 style={{ margin: '0 0 10px', fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Fingerprint size={17} color="var(--accent)" /> Per-Device Biometrics (WebAuthn)
+                </h3>
+                <p style={{ margin: '0 0 10px', fontSize: 12, color: 'var(--text-secondary)' }}>
+                  Uses your current device&apos;s security method (Windows Hello, Face ID, Touch ID, Android biometrics, or passkey). Enrollment is bound per device.
+                </p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                      Current Device ({bioSupport?.deviceLabel ?? 'Checking'})
+                    </span>
+                    <StatusBadge tone={bioSupport?.supported && bioSupport.platformAvailable ? 'ok' : 'neutral'}>
+                      {!bioSupport
+                        ? 'Checking'
+                        : bioSupport.supported && bioSupport.platformAvailable
+                          ? 'Authenticator Available'
+                          : 'Not available'}
+                    </StatusBadge>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>This Device Status</span>
+                    <StatusBadge tone={biometricEnabled ? 'ok' : 'neutral'}>
+                      {biometricEnabled
+                        ? biometricPrfUnlockAvailable
+                          ? 'Enrolled (Hardware Key)'
+                          : 'Enrolled (PIN Required for Vault)'
+                        : 'Not enrolled on this device'}
+                    </StatusBadge>
+                  </div>
+
+                  {biometricCredentials && biometricCredentials.length > 0 && (
+                    <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, padding: 10 }}>
+                      <strong>Registered Devices ({biometricCredentials.length})</strong>
+                      {biometricCredentials.map((cred) => {
+                        const isCurrent = cred.deviceId === currentDeviceId;
+                        return (
+                          <div
+                            key={cred.credentialIdBase64Url}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <span>
+                              {cred.deviceLabel} {isCurrent ? '(This Device)' : '(Other Device)'}
+                            </span>
+                            <span style={{ color: 'var(--text-muted)' }}>
+                              {formatDateTimeShort(cred.enrolledAt)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <PinInput
+                    id="bio-confirm-pin"
+                    label="Confirm 6–12 Digit PIN to Enable or Disable"
+                    value={bioConfirmPin}
+                    onChange={(next) => {
+                      setBioStatusMsg(null);
+                      setBioConfirmPin(next);
+                    }}
+                  />
+
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={
+                        bioBusy ||
+                        !bioSupport?.supported ||
+                        !bioSupport.platformAvailable ||
+                        bioConfirmPin.length < PIN_MIN_LENGTH
+                      }
+                      onClick={handleEnrollBiometrics}
+                    >
+                      {bioBusy
+                        ? 'Setting up...'
+                        : biometricEnabled
+                          ? 'Re-enroll Biometrics on This Device'
+                          : 'Enable Biometrics on This Device'}
+                    </button>
+                    {biometricEnabled && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={bioConfirmPin.length < PIN_MIN_LENGTH}
+                        onClick={() => handleDisableBiometrics(currentDeviceId)}
+                      >
+                        Disable on This Device
+                      </button>
+                    )}
+                  </div>
+
+                  {bioStatusMsg && <StatusBadge tone={bioStatusMsg.tone}>{bioStatusMsg.message}</StatusBadge>}
+                </div>
               </div>
             </div>
-          )}
+          </div>
         </div>
 
         {authUser?.role === 'admin' && (
@@ -3132,11 +3237,6 @@ export function SecurityCenterScreen() {
       <div className="card" style={{ marginBottom: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 12 }}>
           <h2 style={{ margin: 0, fontSize: 17 }}>Account Security Activity</h2>
-          {authUser && (
-            <button type="button" className="btn btn-sm" onClick={loadLogs}>
-              <RefreshCw size={14} /> Refresh
-            </button>
-          )}
         </div>
         {!authUser ? (
           <EmptyState

@@ -16,7 +16,7 @@ import {
   type TrendingCoin,
 } from '@wallet/shared';
 import { signEvmTransaction, signSolanaSerializedTransaction } from '@wallet/core';
-import { RefreshCw, Star } from 'lucide-react';
+import { Star } from 'lucide-react';
 import { useWallet, type ScreenId } from '../state/WalletContext';
 import { apiClient } from '../services/apiClient';
 import { emitWalletRefresh, useFiatSupport } from '../hooks/useWalletData';
@@ -93,6 +93,13 @@ export function MarketScreen() {
 
   useEffect(() => {
     loadMarket();
+    if (typeof window === 'undefined') return;
+    const timerId = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void loadMarket();
+      }
+    }, 45_000);
+    return () => window.clearInterval(timerId);
   }, [authUser?.id]);
 
   const filtered = coins.filter((c) => {
@@ -196,11 +203,6 @@ export function MarketScreen() {
         subtitle="Track live prices, 24h changes, and your watchlist."
         onBack={() => (goBack ? goBack('home') : setScreen('home'))}
         backLabel="Back"
-        action={
-          <button type="button" className="btn btn-sm" onClick={loadMarket} disabled={loading}>
-            <RefreshCw size={14} /> {loading ? 'Refreshing...' : 'Refresh'}
-          </button>
-        }
       />
       <TradeSubNav active="market" />
 
